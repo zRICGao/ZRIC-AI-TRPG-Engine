@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>角色卡 · Apertus Mundus</title>
+  <link rel="stylesheet" href="/frontend_workbench.css?v=20261118"><link rel="stylesheet" href="/character_cards.css?v=cards-1.0.3">
+  <script src="/frontend_vendor/vue.global.prod.js" defer></script>
+  <script src="/frontend_api.js" defer></script><script src="/frontend_sync.js" defer></script>
+  <script src="/character_cards.js?v=cards-1.0.3" defer></script>
+</head>
+<body>
+<div id="character-cards" v-cloak>
+  <header class="cc-header"><a href="/index.html">← 返回工作台</a><span>Apertus Mundus</span><button @click="refresh" :disabled="working">刷新列表</button></header>
+  <main class="cc-shell">
+    <button v-if="editor" class="cc-library-toggle" @click="libraryExpanded=!libraryExpanded" :aria-expanded="libraryExpanded" aria-controls="card-library">{{libraryExpanded ? '收起角色列表' : '切换角色'}}<span>{{editor.name || '新角色卡'}}</span></button>
+    <aside id="card-library" class="cc-library" :class="{'cc-library-collapsed':editor && !libraryExpanded}" aria-label="角色列表">
+      <h1>角色卡</h1><p>先写下一个人，<br>再让故事留下经历。</p>
+      <nav class="cc-tabs" aria-label="角色来源"><button @click="switchTab('library')" :disabled="working" :aria-current="tab==='library'?'page':null">卡库模板</button><button @click="switchTab('world')" :disabled="working" :aria-current="tab==='world'?'page':null">本局角色</button></nav>
+      <label class="cc-search">查找角色<input v-model="search" type="search" placeholder="输入名称"></label>
+      <div class="cc-actions" v-if="tab==='library'"><button class="cc-primary" @click="newCard" :disabled="working">新建角色卡</button><button @click="$refs.importFile.click()" :disabled="working">导入文件</button><input ref="importFile" type="file" accept=".json,application/json" hidden @change="importFile"></div>
+      <ul class="cc-list"><li v-for="item in visibleItems" :key="item.id || item.entity_uid"><button @click="select(item)" :aria-current="selectedKey===(tab==='library'?item.id:item.entity_uid)?'true':null"><strong>{{item.name}}</strong><span v-if="tab==='library'">模板 · 第 {{item.revision}} 版</span><span v-else>{{item.role==='PC'?'玩家角色':'NPC'}} · {{item.status==='benched'?'已离场':'在场'}}{{item.draft_revision?' · 有待应用修改':''}}</span></button></li></ul>
+      <p v-if="!visibleItems.length" class="cc-empty-list">{{search?'没有匹配的角色。':tab==='library'?'卡库还没有角色。可以从一个名字开始。':'本局还没有角色。请从卡库选择一张卡入场。'}}</p>
+    </aside>
+    <section class="cc-workspace" aria-label="角色编辑">
+      <p v-if="error" class="cc-error" role="alert">{{error}}</p><p v-if="message" class="cc-message" role="status">{{message}}</p>
+      <section v-if="!editor" class="cc-welcome"><h2>为下一次相遇<br>准备一个角色。</h2><p>保存背景、性格和行事风格，或只留下一个名字。每项设定都可以稍后补充。</p><button class="cc-primary" @click="newCard">创建第一张角色卡</button><p class="cc-help">模板保留原貌；入场后的经历随剧本保存。</p></section>
+      <template v-else>
+        <div class="cc-editor-heading"><div><h2>{{editingWorld?'本局设定':importPreview?'导入预览':editor.id?'编辑模板':'新建角色卡'}}</h2><p>{{editingWorld?'修改先暂存，当前轮结束后再应用。':'填写你在意的部分，其余可以留白。'}}</p></div><span class="cc-revision" v-if="editor.revision">第 {{editor.revision}} 版</span></div>
+        <form @submit.prevent="save" @input="dirty=true"><fieldset class="cc-edit-fields" :disabled="working" aria-label="角色设定字段">
+          <label class="cc-name">显示名称<input v-model="editor.name" maxlength="100" :readonly="editingWorld" placeholder="未命名角色"></label>
+          <p v-if="editingWorld && editor.draft" class="cc-notice">正在编辑待应用版本；当前对话仍使用生效版本。<button type="button" @click="showEffective=!showEffective">{{showEffective?'收起生效设定':'查看生效设定'}}</button></p>
+          <div v-if="showEffective && editingWorld" class="cc-preview"><template v-for="f in fields" :key="f.key"><h3 v-if="editor.profile[f.key]">{{f.label}}</h3><p v-if="editor.profile[f.key]">{{editor.profile[f.key]}}</p></template><template v-for="(item,i) in editor.profile.custom" :key="'effective-'+i"><h3>{{item.title || '自定义模块'}}</h3><p>{{item.content}}</p></template></div>
+          <details v-for="f in fields" :key="f.key" class="cc-module"><summary>{{f.label}} <span>{{form[f.key]?'已填写':'可选'}}</span></summary><label :for="'field-'+f.key">{{f.help}}</label><textarea :id="'field-'+f.key" v-model="form[f.key]" rows="5" :placeholder="f.placeholder"></textarea></details>
+          <details class="cc-module"><summary>自定义模块 <span>可选</span></summary><div class="cc-custom" v-for="(item,i) in form.custom" :key="i"><label>模块标题<input v-model="item.title"></label><label>内容<textarea v-model="item.content" rows="4"></textarea></label><button type="button" @click="form.custom.splice(i,1);dirty=true">移除此模块</button></div><button type="button" @click="form.custom.push({title:'',content:''});dirty=true">添加模块</button></details>
+          <div class="cc-savebar"><button class="cc-primary" :disabled="working">{{working?'处理中…':editingWorld?'暂存修改':importPreview?'确认导入并保存':'保存角色卡'}}</button><span>{{dirty?'有尚未保存的编辑':!editingWorld&&!editor.id?'尚未保存':editingWorld&&editor.draft?'修改已暂存，尚未生效':'内容已保存'}}</span></div>
+        </fieldset></form>
+        <section class="cc-next" aria-label="角色操作">
+          <template v-if="!editingWorld && editor.id"><h3>带入故事</h3><p>入场会创建独立的局内角色，模板保持原样。</p><div class="cc-actions"><button ref="admissionButton" @click="openAdmission" :disabled="working || dirty">安排入场</button><button @click="download" :disabled="working || dirty">导出文件</button><button @click="duplicate" :disabled="working || dirty">复制模板</button><button class="cc-danger" @click="remove" :disabled="working || dirty">删除模板</button></div><p v-if="instances.length" class="cc-help">本局已有 {{instances.length}} 名角色来自此卡。可在“本局角色”中重新登场，继续原有经历。</p></template>
+          <template v-if="editingWorld"><h3>本局角色</h3><p v-if="world.busy">当前有 {{world.candidates.length}} 个待确认候选{{world.generating?'，且有生成任务进行中':''}}。请先完成当前轮，再改变角色。</p><div class="cc-actions"><button class="cc-primary" @click="apply" :disabled="working || dirty || !editor.draft || world.busy">应用待存设定</button><button @click="discard" :disabled="working || !editor.draft">丢弃待存修改</button><button @click="presence" :disabled="working || world.busy">{{currentCharacter?.status==='benched'?'重新登场':'暂时离场'}}</button><button ref="growthButton" @click="openGrowth" :disabled="working || dirty">另存成长副本</button></div><div v-if="world.busy" class="cc-cancel"><label>需要取消的当前轮<select v-model="cancelTeam"><option value="main">主队伍</option><option v-for="team in world.teams" :value="String(team.id)">{{team.label}}</option></select></label><button @click="cancelRound" :disabled="working">取消本轮候选，保留文字</button></div></template>
+        </section>
+      </template>
+    </section>
+  </main>
+  <dialog ref="admitDialog" class="cc-dialog" aria-labelledby="admit-title" @cancel="dialogError=''">
+    <form @submit.prevent="admit"><h2 id="admit-title">安排角色入场</h2><p>不需要绑定地图。入场后，经历随当前剧本保存。</p><label>入场名称<input v-model="admission.name" required maxlength="100"></label><label>控制身份<select v-model="admission.role"><option value="NPC">NPC · 由 DM / AI 扮演</option><option value="PC">玩家角色 · 决定由玩家作出</option></select></label><label>所属队伍<select v-model="admission.team"><option value="">主队伍 / 未分队</option><option v-for="team in world.teams" :value="String(team.id)">{{team.label}}</option></select></label><p v-if="world.busy" class="cc-notice">当前轮尚未结束。名称和选择已保留；完成或取消当前轮后可重新尝试。</p><p v-if="dialogError" role="alert" class="cc-error">{{dialogError}}</p><div class="cc-actions"><button type="button" @click="$refs.admitDialog.close()">返回编辑</button><button class="cc-primary" :disabled="working">确认入场</button></div></form>
+  </dialog>
+  <dialog ref="growthDialog" class="cc-dialog" aria-labelledby="growth-title">
+    <form @submit.prevent="exportGrowth"><h2 id="growth-title">另存成长副本</h2><p>选择要带走的设定与经历。原卡保持不变，世界绑定不会复制。</p><label>新卡名称<input v-model="growth.name" required maxlength="100"></label><fieldset><legend>设定模块</legend><label v-for="f in fields" class="cc-check"><input type="checkbox" :value="f.key" v-model="growth.fields">{{f.label}}</label><label class="cc-check"><input type="checkbox" value="custom" v-model="growth.fields">自定义模块</label></fieldset><fieldset v-if="editor?.memories?.length"><legend>本局记忆</legend><label class="cc-check" v-for="m in editor.memories"><input type="checkbox" :value="m.id" v-model="growth.memory_ids">{{m.content}}</label></fieldset><fieldset v-if="editor?.relations?.length"><legend>本局关系</legend><label class="cc-check" v-for="r in editor.relations"><input type="checkbox" :value="r.uid" v-model="growth.relation_ids">{{r.predicate}} · {{r.target_name}} · {{r.description}}</label></fieldset><p v-if="dialogError" role="alert" class="cc-error">{{dialogError}}</p><div class="cc-actions"><button type="button" @click="$refs.growthDialog.close()">返回编辑</button><button class="cc-primary" :disabled="working">保存为新卡</button></div></form>
+  </dialog>
+</div>
+</body></html>

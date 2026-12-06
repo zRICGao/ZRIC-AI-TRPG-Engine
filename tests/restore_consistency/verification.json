@@ -1,0 +1,19 @@
+{
+  "date": "2026-11-06",
+  "source": "root Chinese application",
+  "passed": 153,
+  "run": 153,
+  "suites": {
+    "restore_consistency": 19,
+    "original_save_restore_cases": 8,
+    "npc_review": 22,
+    "interactions": 24,
+    "world": 80
+  },
+  "source_sha256": {
+    "world.py": "1add07451dbdcfe672ce09a10720c9e6a89368b5bb91f34a979336414ab7b0f2",
+    "npc_review.py": "0557e8e161488c07ee3337f7e20504b6fffc03d8c633f4d30c6f5b4fe3faa763",
+    "selected_branches.py": "13c27aef4ae5def2e3ca02d655738e81debf592c49bc00d53fe1e72f4b652254",
+    "campaigns.py": "8b419d50b433a0efb449242e3d7fb8ca2cfe7afa5035d0a6e634e3aca398eb64"
+  }
+}

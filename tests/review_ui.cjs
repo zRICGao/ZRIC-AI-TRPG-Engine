@@ -1,0 +1,94 @@
+const {chromium} = require('playwright');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+(async () => {
+  const browser = await chromium.launch({headless:true, channel:process.env.PLAYWRIGHT_CHANNEL || 'msedge'});
+  try {
+    const context = await browser.newContext({viewport:{width:1365,height:980}, reducedMotion:'reduce'});
+    await context.route(/https:\/\//, route => route.abort());
+    const page = await context.newPage(), errors=[];
+    page.on('pageerror', e => errors.push(e.message));
+    page.on('dialog', d => d.dismiss());
+    await page.goto('http://127.0.0.1:8766');
+    await page.getByRole('button',{name:'恢复当前会话'}).click();
+    await page.waitForSelector('.workbench');
+    await page.evaluate(() => {window.vm=document.querySelector('#app').__vue_app__._container._vnode.component.proxy;});
+    const snapshots=[];
+    for (const width of [1365,768,390]) {
+      await page.setViewportSize({width,height:980});
+      await page.screenshot({path:`tests/review-gm-${width}.png`,fullPage:true});
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth), `page overflow at ${width}`);
+      const bounds = await page.locator('main').boundingBox();
+      assert(bounds.width >= Math.min(300,width-24), `main content squeezed at ${width}`);
+    }
+    await page.setViewportSize({width:1365,height:980});
+    const memoryButton = page.getByRole('button',{name:'记忆流',exact:true});
+    await memoryButton.click();
+    const dialog = page.getByRole('dialog',{name:'记忆流',exact:true});
+    await dialog.waitFor();
+    assert(await dialog.evaluate(el=>el.contains(document.activeElement)), 'dialog must take focus');
+    await page.keyboard.press('Shift+Tab');
+    assert(await dialog.evaluate(el=>el.contains(document.activeElement)), 'backward tab must stay in dialog');
+    await dialog.getByRole('textbox',{name:'记忆内容'}).fill('Keep this unsaved draft');
+    await page.route('**/api/game/memory',r=>r.request().method()==='PUT'
+      ?r.fulfill({status:422,contentType:'application/json',body:JSON.stringify({status:'error',message:'Test save rejected'})}) :r.continue());
+    await dialog.getByRole('button',{name:/保存/}).click();
+    assert(await dialog.isVisible());
+    assert.equal(await dialog.getByRole('textbox',{name:'记忆内容'}).inputValue(),'Keep this unsaved draft');
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state:'hidden'});
+    assert(await memoryButton.evaluate(el=>el===document.activeElement), 'restore opener focus');
+    await page.unroute('**/api/game/memory');
+    await page.evaluate(()=>vm.requestError='');
+    const dialogs = ['showApiKeyPanel','showCharModal','showPersonaModal','showExportModal','showBattleReportModal','showMemoryModal','showWorldviewModal','showLorebookModal','showTriggerModal','timelinePanelOpen','showTlEditModal','showTlMemoryModal','showTlDynamicModal','showMergeModal','showTlRoomModal','showWorldEntitiesModal','showRagModal','showMapModal'];
+    for (const flag of dialogs) {
+      await page.evaluate(flag=>{vm[flag]=true;},flag);
+      await page.getByRole('dialog').waitFor();
+      snapshots.push({flag,unlabeled:await page.getByRole('dialog').locator('input,select,textarea').evaluateAll(els=>els.filter(e=>!e.getAttribute('aria-label')&&!e.labels?.length&&e.type!=='hidden').map(e=>e.outerHTML))});
+      await page.setViewportSize({width:390,height:844});
+      const box = await page.getByRole('dialog').boundingBox();
+      assert(box.x>=0 && box.x+box.width<=391, `${flag} outside mobile viewport`);
+      await page.keyboard.press('Escape');
+      await page.getByRole('dialog').waitFor({state:'hidden'});
+      await page.setViewportSize({width:1365,height:980});
+    }
+    assert.deepEqual(snapshots.flatMap(x=>x.unlabeled),[]);
+    await page.evaluate(()=>{vm.showMapModal=true;vm.mapFloors=[1];});
+    await page.getByRole('button',{name:'新增上层'}).click();
+    assert.equal(await page.evaluate(()=>vm.mapActiveFloor),2);
+    await page.getByRole('button',{name:'新建房间',exact:true}).click();
+    await page.getByRole('textbox',{name:'房间名称',exact:true}).fill('Keyboard room');
+    await page.getByRole('button',{name:'确认',exact:true}).click();
+    await page.waitForFunction(()=>vm.mapRooms.some(r=>r.label==='Keyboard room'));
+    await page.getByRole('spinbutton',{name:'X 坐标'}).fill('240');
+    await page.getByRole('spinbutton',{name:'X 坐标'}).press('Tab');
+    await page.waitForFunction(()=>vm.mapRooms.find(r=>r.label==='Keyboard room')?.x===240);
+    await page.evaluate(()=>{vm.mapSelectedRoom=null;});
+    await page.getByRole('button',{name:'Keyboard room',exact:true}).focus();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(()=>vm.mapSelectedRoom?.label==='Keyboard room');
+    await page.evaluate(async()=>{const team=vm.timelines[0];await vm.mapSetTimelineRoom(team.id,vm.mapSelectedRoom.id);await vm.mapSetTimelineRoom(team.id,null);});
+    assert.equal(await page.evaluate(()=>vm.timelines[0].current_room_id),null);
+    await page.screenshot({path:'tests/review-map.png'});
+    await page.keyboard.press('Escape');
+    const phone = await context.newPage();
+    phone.on('pageerror',e=>errors.push(e.message));
+    await phone.setViewportSize({width:390,height:844});
+    await phone.goto('http://127.0.0.1:8766/phone.html');
+    await phone.waitForSelector('.contact-row');
+    await phone.locator('.contact-row').first().focus();
+    await phone.keyboard.press('Enter');
+    await phone.getByRole('textbox',{name:'消息',exact:true}).waitFor({state:'visible'});
+    await phone.waitForFunction(()=>!document.querySelector('textarea').disabled);
+    await phone.getByRole('textbox',{name:'消息',exact:true}).fill('正在输入');
+    let sends=0;
+    phone.on('request',r=>{if(r.url().includes('/npc-chat/stream'))sends++;});
+    await phone.getByRole('textbox',{name:'消息',exact:true}).dispatchEvent('keydown',{key:'Enter',code:'Enter',isComposing:true});
+    assert.equal(sends,0,'IME composition must not send a message');
+    assert.equal(await phone.getByRole('textbox',{name:'消息',exact:true}).inputValue(),'正在输入');
+    await phone.screenshot({path:'tests/review-phone.png'});
+    fs.writeFileSync('tests/review-ui-results.json',JSON.stringify({dialogs:snapshots,errors},null,2));
+    assert.deepEqual(errors,[]);
+    console.log('PASS: desktop/tablet/mobile layout, dialog focus and Escape, failed-save draft retention, form labels, upper-floor action, keyboard contacts, IME input.');
+  } finally {await browser.close();}
+})().catch(e=>{console.error(e);process.exitCode=1;});
