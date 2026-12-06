@@ -2,10 +2,14 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<script>
+if (location.protocol === 'file:') location.replace('http://127.0.0.1:8000/phone.html');
+</script>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#ededed">
 <title>通讯</title>
-<script src="https://cdn.tailwindcss.com"></script>
-<script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+<script src="/frontend_vendor/tailwind.js"></script>
+<script src="/frontend_vendor/vue.global.prod.js"></script>
 <style>
 :root {
   --green: #07c160;
@@ -80,18 +84,6 @@ body {
 }
 .input-bar textarea:focus { border-color: #b0b0b0; }
 
-/* ── 底部 Tab ── */
-.tab-bar {
-  display: flex; background: var(--header);
-  border-top: .5px solid #d6d6d6;
-  padding-bottom: env(safe-area-inset-bottom);
-}
-.tab-item {
-  flex: 1; display: flex; flex-direction: column; align-items: center;
-  gap: 2px; padding: 6px 0 4px; cursor: pointer;
-}
-.tab-label { font-size: 10px; }
-
 /* ── 打字动画 ── */
 .dots { display: inline-flex; gap: 3px; vertical-align: middle; }
 .dots span {
@@ -119,6 +111,18 @@ body {
   width: 9px; height: 9px; border-radius: 50%;
   border: 1.5px solid #fff;
 }
+
+#app { height:100dvh; }
+button, a, input, textarea { touch-action:manipulation; }
+:focus-visible { outline:2px solid #006b35 !important; outline-offset:3px; }
+.contact-row { width:100%; text-align:left; }
+.contact-row[style] { opacity:1 !important; }
+.text-gray-400, .text-gray-300, [style*="color:#aaa"], [style*="color:#888"], [style*="color:#999"] { color:#626262 !important; }
+.input-bar button { background:#006b35 !important; }
+.icon-button { min-width:44px; min-height:44px; display:flex; align-items:center; justify-content:center; }
+.input-bar textarea { min-width:0; }
+[role="alert"] { padding:12px; color:#8b1f1f; background:#fff0f0; overflow-wrap:anywhere; }
+@media (prefers-reduced-motion:reduce) { *,*::before,*::after { animation:none !important; transition:none !important; } }
 </style>
 </head>
 <body>
@@ -131,30 +135,31 @@ body {
 
     <!-- 顶栏 -->
     <div class="flex items-center justify-between px-4 pt-10 pb-2" style="background:var(--header);border-bottom:.5px solid var(--divider)">
-      <span class="text-[18px] font-semibold">通讯录</span>
-      <svg @click="refreshContacts" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#555" stroke-width="2" stroke-linecap="round" class="cursor-pointer" :class="{'animate-spin': loading}"><path d="M23 4v6h-6"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+      <h1 class="text-[18px] font-semibold">通讯录</h1>
+      <button type="button" @click="refreshContacts" :disabled="loading" aria-label="刷新联系人" class="icon-button"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#555" stroke-width="2" stroke-linecap="round" class="cursor-pointer" :class="{'animate-spin': loading}"><path d="M23 4v6h-6"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></button>
     </div>
 
     <!-- 搜索框 -->
     <div class="px-3 py-2" style="background:var(--header)">
       <div class="flex items-center gap-2 px-3 py-1.5 rounded-lg" style="background:#e5e5e5">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#999" stroke-width="2.5" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input v-model="searchQ" placeholder="搜索联系人" class="bg-transparent text-[13px] outline-none flex-1" style="color:#555">
+        <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#999" stroke-width="2.5" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input aria-label="搜索联系人" name="contact_search" autocomplete="off" v-model="searchQ" placeholder="搜索联系人" class="bg-transparent text-[13px] outline-none flex-1" style="color:#555">
       </div>
     </div>
 
+    <div v-if="contactError" role="alert">{{ contactError }} 请刷新后重试。</div>
     <!-- 列表主体 -->
     <div class="flex-1 overflow-y-auto" style="background:#f2f2f2">
 
       <!-- 加载中 -->
       <div v-if="loading" class="flex flex-col items-center justify-center py-24 gap-3 text-gray-400 text-sm">
-        <svg class="animate-spin" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.22-8.56"/></svg>
+        <svg aria-hidden="true" class="animate-spin" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.22-8.56"/></svg>
         正在同步联系人…
       </div>
 
       <!-- 无联系人 -->
       <div v-else-if="filteredContacts.length === 0" class="flex flex-col items-center justify-center py-24 gap-3">
-        <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="#ccc" stroke-width="1.3"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <svg aria-hidden="true" width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="#ccc" stroke-width="1.3"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
         <span class="text-sm text-gray-400">{{ searchQ ? '未找到匹配的联系人' : '暂无已交互的 NPC' }}</span>
         <span v-if="!searchQ" class="text-xs text-gray-300 text-center px-8">在主线剧情中与 NPC 发生互动后，他们会出现在这里</span>
         <!-- DEBUG 信息 -->
@@ -166,7 +171,7 @@ body {
         <!-- 活跃 NPC -->
         <div v-if="activeGroup.length">
           <div class="px-4 py-1.5 text-[11px] font-medium" style="color:#999;background:#f2f2f2">在线</div>
-          <div v-for="npc in activeGroup" :key="npc.id" class="contact-row" @click="openChat(npc)">
+          <button type="button" v-for="npc in activeGroup" :key="npc.id" class="contact-row" @click="openChat(npc)">
             <div class="ava" :style="{ background: npc.avatarColor }">
               {{ npc.name.charAt(0) }}
               <div class="online-dot" style="background:#44b349"></div>
@@ -181,13 +186,13 @@ body {
               </div>
             </div>
             <div v-if="npc.unread" class="unread-dot"></div>
-          </div>
+          </button>
         </div>
 
         <!-- 离线 NPC -->
         <div v-if="inactiveGroup.length">
           <div class="px-4 py-1.5 text-[11px] font-medium" style="color:#999;background:#f2f2f2">离线</div>
-          <div v-for="npc in inactiveGroup" :key="npc.id" class="contact-row" @click="openChat(npc)" style="opacity:.75">
+          <button type="button" v-for="npc in inactiveGroup" :key="npc.id" class="contact-row" @click="openChat(npc)" style="opacity:.75">
             <div class="ava" :style="{ background: npc.avatarColor }">
               {{ npc.name.charAt(0) }}
               <div class="online-dot" style="background:#ccc"></div>
@@ -200,30 +205,11 @@ body {
               <div class="text-[12px] truncate mt-0.5" style="color:#aaa">{{ npc.lastMsg || npc.description || '暂无消息' }}</div>
             </div>
             <div v-if="npc.unread" class="unread-dot"></div>
-          </div>
+          </button>
         </div>
       </div>
     </div>
 
-    <!-- 底部 Tab -->
-    <div class="tab-bar">
-      <div class="tab-item">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="var(--green)"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/></svg>
-        <span class="tab-label" style="color:var(--green)">消息</span>
-      </div>
-      <div class="tab-item">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--tab-inactive)" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M20 21a8 8 0 1 0-16 0"/></svg>
-        <span class="tab-label" style="color:var(--tab-inactive)">联系人</span>
-      </div>
-      <div class="tab-item">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--tab-inactive)" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
-        <span class="tab-label" style="color:var(--tab-inactive)">动态</span>
-      </div>
-      <div class="tab-item">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--tab-inactive)" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.07 4.93l-1.41 1.41M4.93 4.93l1.41 1.41M4.93 19.07l1.41-1.41M19.07 19.07l-1.41-1.41M20 12h2M2 12h2M12 20v2M12 2v2"/></svg>
-        <span class="tab-label" style="color:var(--tab-inactive)">设置</span>
-      </div>
-    </div>
   </div>
 
   <!-- ══════════════════════════════════════════
@@ -233,29 +219,31 @@ body {
 
     <!-- 顶栏 -->
     <div class="flex items-center px-3 pt-10 pb-2.5" style="background:var(--header);border-bottom:.5px solid var(--divider)">
-      <div @click="goBack" class="flex items-center gap-0.5 cursor-pointer pr-3 py-1">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#1a1a1a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
-      </div>
+      <button type="button" aria-label="返回联系人" :disabled="waiting" @click="goBack" class="flex items-center gap-0.5 cursor-pointer pr-3 py-1" style="min-width:44px;min-height:44px">
+        <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#1a1a1a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+      </button>
       <div class="flex-1 flex flex-col items-center pr-7">
         <span class="text-[17px] font-semibold truncate max-w-[60vw]">{{ active?.name }}</span>
         <!-- 情绪状态行 -->
-        <div class="flex gap-2 text-[10px] mt-0.5" style="color:#aaa" v-if="active">
+        <div class="flex gap-2 text-[12px] mt-0.5" style="color:#666" v-if="active">
           <span :style="{ color: trustColor(active.trust) }">信任 {{ active.trust > 0 ? '+' : '' }}{{ active.trust }}</span>
           <span>恐惧 {{ active.fear }}</span>
-          <span :style="{ color: active.irritation >= 40 ? '#e74c3c' : '#aaa' }">烦躁 {{ active.irritation }}</span>
+          <span :style="{ color: active.irritation >= 40 ? '#a53028' : '#666' }">烦躁 {{ active.irritation }}</span>
         </div>
       </div>
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#555" stroke-width="2"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg>
     </div>
 
+    <p v-if="activeUnavailable" role="alert" style="padding:10px 16px;color:#9b2226;background:#fff">此角色已不在当前世界中。已保留输入，请复制后返回联系人。</p>
     <!-- 消息区 -->
-    <div class="flex-1 overflow-y-auto px-3 py-3" id="msg-scroll" style="background:var(--bg)">
+    <p v-if="contactError" role="alert" style="padding:8px 16px;background:#fff;color:#9b2226">{{ contactError }}</p>
+    <div class="flex-1 overflow-y-auto px-3 py-3" id="msg-scroll" role="log" aria-label="聊天消息" :aria-busy="waiting" style="background:var(--bg)">
       <!-- 时间戳 -->
       <div class="text-center mb-4">
         <span class="text-[11px] px-2 py-0.5 rounded" style="color:#888;background:#cecece">{{ timeLabel }}</span>
       </div>
 
-      <div v-for="(m, i) in messages" :key="i" class="flex mb-3" :class="m.role === 'player' ? 'justify-end' : 'justify-start'">
+      <button v-if="historyCursor" type="button" @click="loadOlder" :disabled="waiting" style="display:block;margin:0 auto 16px;padding:8px 12px;text-decoration:underline">加载更早消息</button>
+      <div v-for="(m, i) in messages" :key="m.id || (m.operation_key + m.role)" class="flex mb-3" :class="m.role === 'player' ? 'justify-end' : 'justify-start'">
 
         <!-- NPC 头像 -->
         <div v-if="m.role === 'npc'" class="ava ava-sm flex-shrink-0 mr-2.5 mt-0.5" :style="{ background: active?.avatarColor }">
@@ -268,6 +256,8 @@ body {
                ? 'bg-[#95ec69] rounded-xl rounded-tr-sm bubble-player'
                : 'bg-white rounded-xl rounded-tl-sm bubble-npc'">
           <span>{{ m.content }}</span>
+          <button v-if="m.role==='player' && m.status==='generating' && !waiting" type="button" @click="openChat(active)" style="display:block;margin-top:8px;text-decoration:underline;font-size:12px">正在回复 · 刷新状态</button>
+          <button v-if="m.role==='player' && m.status==='failed'" type="button" @click="send(m)" :disabled="waiting" style="display:block;margin-top:8px;text-decoration:underline;font-size:12px">回复未完成 · 重试</button>
           <span v-if="m.typing && !m.content" class="dots"><span></span><span></span><span></span></span>
           <span v-else-if="m.typing" class="dots ml-1"><span></span><span></span><span></span></span>
         </div>
@@ -279,23 +269,21 @@ body {
 
     <!-- 输入栏 -->
     <div class="input-bar">
-      <svg width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="#888" stroke-width="1.8" class="flex-shrink-0 mb-0.5"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
-      <textarea v-model="input" @keydown.enter.exact.prevent="send" ref="inputEl"
+      <textarea v-model="input" @keydown.enter.exact="sendOnEnter" aria-label="消息" name="message" autocomplete="off" ref="inputEl"
                 placeholder="发送消息…" :disabled="waiting" rows="1"></textarea>
-      <div v-if="input.trim()" @click="send"
+      <button type="button" @click="send" :disabled="!input.trim() || waiting || activeUnavailable"
            class="flex-shrink-0 w-14 h-9 rounded-md flex items-center justify-center text-white text-[15px] font-medium cursor-pointer select-none active:opacity-80"
-           style="background:var(--green)">发送</div>
-      <svg v-else width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="#888" stroke-width="1.8" class="flex-shrink-0 mb-0.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+           style="background:var(--green);min-height:44px">发送</button>
     </div>
   </div>
 
 </div>
 
+<script src="/frontend_api.js"></script>
+<script src="/frontend_sync.js"></script>
 <script>
 const { createApp, ref, reactive, computed, nextTick, onMounted } = Vue;
-const API = (window.location.origin === 'null' || window.location.protocol === 'file:')
-  ? 'http://127.0.0.1:8000'
-  : window.location.origin;
+const API = WorldAPI.base;
 
 const COLORS = ['#4a90d9','#e6715a','#f5a623','#7b68ee','#50c878','#e84393','#00b894','#6c5ce7','#fd9644','#eb3b5a','#3867d6','#8854d0','#20bf6b'];
 function hashColor(n) {
@@ -332,35 +320,48 @@ createApp({
     const loading = ref(true);
     const contacts = ref([]);
     const debugInfo = ref('');
+    const contactError = ref('');
     const searchQ = ref('');
     const active = ref(null);
+    const activeUnavailable = ref(false);
     const messages = ref([]);
     const input = ref('');
     const waiting = ref(false);
     const inputEl = ref(null);
-    // 各 NPC 聊天缓存 { name: [...msgs] }（内存，同步自 localStorage）
-    const chatCache = reactive({});
-    let campaignKey = 'default';   // 由 worldview 哈希确定，refreshContacts 后赋值
+    const rawTimeline = new URLSearchParams(location.search).get('timeline_id');
+    const timelineId = rawTimeline && /^\d+$/.test(rawTimeline) ? Number(rawTimeline) : null;
+    let openingChat = 0;
+    const historyCursor = ref(null);
+    let historyEpoch = '';
+    const pendingKey = uid => 'npc-pending:'+location.origin+':'+timelineId+':'+uid;
+    function mergeHistory(data) {
+      if (historyEpoch && data.epoch!==historyEpoch) messages.value=[];
+      historyEpoch=data.epoch;
+      const incoming=(data.logs||[]).map(m=>({...m,role:m.sender,content:m.message,typing:false}));
+      const keys=new Set(incoming.filter(m=>m.operation_key).map(m=>m.operation_key+':'+m.role));
+      const ids=new Set(incoming.map(m=>m.id));
+      messages.value=[...messages.value.filter(m=>!ids.has(m.id) && !keys.has(m.operation_key+':'+m.role)),...incoming]
+        .sort((a,b)=>(a.id||Number.MAX_SAFE_INTEGER)-(b.id||Number.MAX_SAFE_INTEGER));
+    }
+    const loadOlder = async () => {
+      if(waiting.value || !historyCursor.value || !active.value)return;
+      waiting.value=true;
+      try {
+        const q=new URLSearchParams({entity_uid:active.value.entity_uid,before_id:historyCursor.value});
+        if(timelineId!==null)q.set('timeline_id',timelineId);
+        const data=await WorldAPI.json('/api/ai/npc-chat/history?'+q);
+        mergeHistory(data);historyCursor.value=data.next_cursor;
+      } catch(e) {contactError.value=e.message;}
+      finally {waiting.value=false;}
+    };
 
-    function hashStr(s) {
-      let h = 0;
-      for (let i = 0; i < Math.min(s.length, 200); i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
-      return (h >>> 0).toString(36);
-    }
-    function lsKey(npcName) { return `phone_chat_${campaignKey}:${npcName}`; }
-    function loadCache(npcName) {
-      try { return JSON.parse(localStorage.getItem(lsKey(npcName)) || 'null'); } catch { return null; }
-    }
-    function saveCache(npcName, msgs) {
-      try { localStorage.setItem(lsKey(npcName), JSON.stringify(msgs)); } catch {}
-    }
 
     const timeLabel = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
 
     // ── 联系人 ──────────────────────────────────────────────────────────────
     const refreshContacts = async () => {
       loading.value = true;
-      debugInfo.value = '';
+      debugInfo.value = ''; contactError.value = '';
       try {
         const [entRes, charRes] = await Promise.all([
           fetch(`${API}/api/world-entities`),
@@ -370,12 +371,13 @@ createApp({
         if (!charRes.ok) throw new Error(`game/state HTTP ${charRes.status}`);
         const entData = await entRes.json();
         const charData = await charRes.json();
-        campaignKey = hashStr(charData.worldview || '');
 
-        const npcEntities = (entData.entities || []).filter(e => e.entity_type === 'npc');
+
+        const pcUids = new Set((charData.characters || []).filter(c=>c.role==='PC').map(c=>c.entity_uid));
+        const npcEntities = (entData.entities || []).filter(e => e.entity_type === 'npc' && !pcUids.has(e.uid));
         const npcChars = (charData.characters || []).filter(c => c.role === 'NPC');
         debugInfo.value = `API=${API} | world-entities总数:${(entData.entities||[]).length} npc:${npcEntities.length} | characters总数:${(charData.characters||[]).length} NPC:${npcChars.length}`;
-        const charSet = new Set(npcChars.map(c => c.name));
+        
 
         const map = new Map();
 
@@ -385,11 +387,13 @@ createApp({
             const raw = e.state_desc || '';
             sd = raw.trim().startsWith('{') ? JSON.parse(raw) : { desc: raw };
           } catch (_) { sd = { desc: e.state_desc || '' }; }
+          if (!sd || typeof sd !== 'object' || Array.isArray(sd)) sd = {};
           sd.emotion = sd.emotion || { trust: 0, fear: 0, irritation: 0 };
-          sd.memory = sd.memory || [];
+          sd.memory = Array.isArray(sd.memory) ? sd.memory.filter(item => typeof item === 'string') : [];
 
           const emo = parseEmotion(sd.emotion);
-          map.set(e.name, {
+          map.set(e.uid, {
+            entity_uid: e.uid,
             id: e.id,
             name: e.name,
             status: e.status || 'active',
@@ -408,8 +412,9 @@ createApp({
 
         // 补充只在 characters 表有、world_entities 没有的 NPC
         for (const c of npcChars) {
-          if (!map.has(c.name)) {
-            map.set(c.name, {
+          if (c.entity_uid && !pcUids.has(c.entity_uid) && !map.has(c.entity_uid)) {
+            map.set(c.entity_uid, {
+              entity_uid: c.entity_uid,
               id: c.id + 90000,
               name: c.name,
               status: c.status || 'active',
@@ -425,22 +430,27 @@ createApp({
           }
         }
 
+        const previewQuery = timelineId===null ? '' : '?timeline_id='+timelineId;
+        const previews = await WorldAPI.json('/api/ai/npc-chat/previews'+previewQuery);
+        for (const row of previews.logs || []) {
+          const npc = map.get(row.entity_uid);
+          if (npc) { npc.lastMsg=row.message; npc.lastTime=row.created_at; }
+        }
         contacts.value = [...map.values()].sort((a, b) => {
           if (a.status === 'active' && b.status !== 'active') return -1;
           if (a.status !== 'active' && b.status === 'active') return 1;
           return (b.lastTime || '').localeCompare(a.lastTime || '');
         });
 
-        // 用 localStorage 缓存叠加 lastMsg，避免 commitToMemory 还未完成时被覆盖为空
-        contacts.value.forEach(c => {
-          const saved = loadCache(c.name);
-          if (!saved || !saved.length) return;
-          const lastNpc = [...saved].reverse().find(m => m.role === 'npc' && m.content);
-          if (lastNpc) c.lastMsg = lastNpc.content.slice(0, 40);
-        });
+        if(active.value) {
+          const fresh=contacts.value.find(npc=>npc.entity_uid===active.value.entity_uid);
+          activeUnavailable.value=!fresh;
+          if(fresh)Object.assign(active.value,fresh);
+        }
+
       } catch (e) {
         console.error('加载联系人失败', e);
-        debugInfo.value = `错误: ${e.message}`;
+        contactError.value = e.message;
       } finally {
         loading.value = false;
       }
@@ -457,7 +467,7 @@ createApp({
 
     // ── 辅助 ────────────────────────────────────────────────────────────────
     const emoWidth = (val, max) => Math.min(100, Math.round(Math.abs(val) / max * 100));
-    const trustColor = (v) => v >= 20 ? '#44b349' : v <= -20 ? '#e74c3c' : '#aaa';
+    const trustColor = (v) => v >= 20 ? '#26752b' : v <= -20 ? '#a53028' : '#666';
 
     const scrollToBottom = () => nextTick(() => {
       const el = document.getElementById('msg-scroll');
@@ -465,164 +475,115 @@ createApp({
     });
 
     // ── 打开聊天 ─────────────────────────────────────────────────────────────
-    const openChat = (npc) => {
+    const openChat = async (npc) => {
+      if (waiting.value || !npc.entity_uid) return;
+      const sequence = ++openingChat;
+      contactError.value='';
       active.value = npc;
-      npc.unread = false;
-      if (!chatCache[npc.name]) {
-        const saved = loadCache(npc.name);
-        chatCache[npc.name] = saved || [{ role: 'npc', content: greetingFor(npc), typing: false }];
-      }
-      messages.value = chatCache[npc.name];
-      chatSlide.value = true;
+      activeUnavailable.value = false;
+      input.value = '';
+      messages.value = [];
       page.value = 'chat';
-      setTimeout(() => { chatSlide.value = false; }, 300);
-      nextTick(() => { scrollToBottom(); inputEl.value?.focus(); });
-    };
-
-    // 根据情绪生成开场白
-    const greetingFor = (npc) => {
-      const { trust = 0, irritation = 0 } = npc;
-      if (irritation >= 40) return '有事？';
-      if (trust >= 40) return `${npc.name}：找我啥事？`;
-      return '你找我？';
+      waiting.value = true;
+      try {
+        const query = new URLSearchParams({entity_uid:npc.entity_uid});
+        if (timelineId !== null) query.set('timeline_id',timelineId);
+        const data = await WorldAPI.json('/api/ai/npc-chat/history?' + query);
+        if (sequence !== openingChat) return;
+        mergeHistory(data); historyCursor.value=data.next_cursor;
+        try {
+          const pending=JSON.parse(localStorage.getItem(pendingKey(npc.entity_uid))||'null');
+          if(pending && pending.epoch===data.epoch && !messages.value.some(m=>m.operation_key===pending.operation_key))
+            messages.value.push({...pending,role:'player',status:'failed',typing:false});
+          if(pending && pending.epoch!==data.epoch)localStorage.removeItem(pendingKey(npc.entity_uid));
+        } catch(_) { /* Storage may be disabled. Server history remains authoritative. */ }
+        nextTick(()=>{scrollToBottom();if (matchMedia('(pointer:fine)').matches) inputEl.value?.focus();});
+      } catch(e) { contactError.value=e.message; page.value='list'; }
+      finally { if(sequence===openingChat) waiting.value=false; }
     };
 
     const goBack = () => {
+      if (waiting.value) return;
       page.value = 'list';
       refreshContacts();
     };
 
     // ── 发消息 ───────────────────────────────────────────────────────────────
-    const send = async () => {
-      if (!input.value.trim() || waiting.value || !active.value) return;
-      const playerText = input.value.trim();
-      messages.value.push({ role: 'player', content: playerText, typing: false });
-      input.value = '';
-      waiting.value = true;
-      scrollToBottom();
-
-      // 最近 8 条作为上下文
-      const recentCtx = messages.value.slice(-8)
-        .map(m => `${m.role === 'player' ? '玩家' : active.value.name}: ${m.content}`)
-        .join('\n');
-
-      const npcMsg = reactive({ role: 'npc', content: '', typing: true });
-      messages.value.push(npcMsg);
-      scrollToBottom();
-
-      let fullReply = '';
-
-      try {
-        const resp = await fetch(`${API}/api/ai/npc-chat/stream`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            npc_name: active.value.name,
-            player_message: playerText,
-            chat_history: recentCtx,
-          }),
-        });
-
-        const reader = resp.body.getReader();
-        const dec = new TextDecoder();
-        let buf = '';
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
-          const parts = buf.split('\n\n');
-          buf = parts.pop();
-          for (const part of parts) {
-            if (!part.startsWith('data: ')) continue;
-            try {
-              const ev = JSON.parse(part.slice(6));
-              if (ev.type === 'text') { npcMsg.content += ev.content; fullReply += ev.content; scrollToBottom(); }
-              else if (ev.type === 'done') { npcMsg.typing = false; }
-            } catch (_) {}
-          }
-        }
-        npcMsg.typing = false;
-      } catch (err) {
-        console.error('聊天失败', err);
-        npcMsg.content = '【信号丢失】';
-        npcMsg.typing = false;
-      } finally {
-        waiting.value = false;
-        scrollToBottom();
-      }
-
-      // ── 持久化聊天记录到 localStorage ────────────────────────────────────
-      if (active.value) saveCache(active.value.name, messages.value);
-
-      // ── 写回记忆与情绪（异步，不阻塞 UI）──────────────────────────────────
-      if (fullReply && active.value) {
-        commitToMemory(active.value.name, playerText, fullReply);
-      }
-
-      // 更新列表里的最后消息
-      if (active.value) {
-        const c = contacts.value.find(x => x.name === active.value.name);
-        if (c) {
-          c.lastMsg = fullReply.slice(0, 40);
-          c.lastTime = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-          c.unread = false;
-        }
-      }
+    const sendOnEnter = event => {
+      if (event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      send();
     };
-
-    // ── 写回 agent /commit 端点 ──────────────────────────────────────────────
-    const commitToMemory = async (npcName, playerMsg, npcReply) => {
+    const send = async (retryMessage=null) => {
+      const retry=retryMessage?.operation_key ? retryMessage : null;
+      if ((!retry && !input.value.trim()) || waiting.value || !active.value || activeUnavailable.value) return;
+      const npc=active.value;
+      const playerText=retry ? retry.content : input.value.trim();
+      const operationKey=retry ? retry.operation_key : WorldAPI.operationKey();
+      let player=retry || reactive({role:'player',content:playerText,operation_key:operationKey,epoch:historyEpoch});
+      player.status='generating';
+      if(!retry)messages.value.push(player);
+      const npcMsg=reactive({role:'npc',content:'',typing:true,operation_key:operationKey});
+      messages.value=messages.value.filter(m=>!(m.role==='npc' && m.operation_key===operationKey && !m.id));
+      messages.value.push(npcMsg);
+      try {localStorage.setItem(pendingKey(npc.entity_uid),JSON.stringify(player));} catch(_) {}
+      input.value='';waiting.value=true;scrollToBottom();
       try {
-        const res = await fetch(`${API}/api/ai/npc-chat/commit`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            npc_name: npcName,
-            player_message: playerMsg,
-            npc_reply: npcReply,
-          }),
-        });
-        const data = await res.json();
-        if (data.status === 'ok' && active.value?.name === npcName) {
-          // 更新当前联系人情绪展示
-          active.value.trust = data.emotion.trust;
-          active.value.fear = data.emotion.fear;
-          active.value.irritation = data.emotion.irritation;
-          active.value.emoTag = emoTagFromEmo(data.emotion);
-          const c = contacts.value.find(x => x.name === npcName);
-          if (c) {
-            c.trust = data.emotion.trust;
-            c.fear = data.emotion.fear;
-            c.irritation = data.emotion.irritation;
-            c.emoTag = emoTagFromEmo(data.emotion);
+        const reply=await WorldAPI.stream('/api/ai/npc-chat/stream',{
+          entity_uid:npc.entity_uid,timeline_id:timelineId,player_message:playerText,operation_key:operationKey
+        },text=>{npcMsg.content=text;scrollToBottom();},event=>{
+          if(event.type==='done' && event.message_ids) {
+            player.id=event.message_ids.player;npcMsg.id=event.message_ids.npc;
+            player.status='done';npcMsg.status='done';
           }
-        }
-      } catch (e) {
-        console.warn('记忆写回失败（不影响聊天）', e);
-      }
+        });
+        npcMsg.content=reply;
+        try {localStorage.removeItem(pendingKey(npc.entity_uid));} catch(_) {}
+        npc.lastMsg=reply.slice(0,80);
+        npc.lastTime=new Date().toISOString();
+      } catch(e) {
+        player.status='failed';npcMsg.status='failed';
+        contactError.value=e.message;
+        // A lost completion response may already have been saved by the server.
+        try {
+          const q=new URLSearchParams({entity_uid:npc.entity_uid});
+          if(timelineId!==null)q.set('timeline_id',timelineId);
+          mergeHistory(await WorldAPI.json('/api/ai/npc-chat/history?'+q));
+        } catch(_) {}
+      } finally {npcMsg.typing=false;waiting.value=false;scrollToBottom();}
     };
 
     // ── URL 参数直跳 ─────────────────────────────────────────────────────────
     const checkUrlParam = () => {
-      const npcName = new URLSearchParams(window.location.search).get('npc');
-      if (!npcName) return;
-      const tryOpen = () => {
-        const found = contacts.value.find(c => c.name === npcName);
-        if (found) { openChat(found); return; }
-        if (loading.value) { setTimeout(tryOpen, 200); return; }
-        openChat({ id: 99999, name: npcName, status: 'active', description: '',
-          avatarColor: hashColor(npcName), emoTag: '', lastMsg: '', lastTime: '', unread: false,
-          trust: 0, fear: 0, irritation: 0 });
-      };
-      tryOpen();
+      const params=new URLSearchParams(location.search);
+      const uid=params.get('entity_uid'), name=params.get('npc');
+      if(!uid && !name) return;
+      const matches=contacts.value.filter(c=>uid ? c.entity_uid===uid : c.name===name);
+      if(matches.length===1) openChat(matches[0]);
+      else debugInfo.value=matches.length>1 ? 'Multiple contacts have this name. Please choose one.' : 'Contact not found.';
     };
 
-    onMounted(() => { refreshContacts().then(checkUrlParam); });
+    onMounted(() => {
+      refreshContacts().then(checkUrlParam);
+      WorldSync.start({kind:'phone',canApply:()=>!waiting.value && !loading.value,
+        onChange:async()=>{
+          await refreshContacts();
+          if(page.value==='chat' && active.value && !activeUnavailable.value && !waiting.value) {
+            const npc=active.value, sequence=openingChat;
+            const query=new URLSearchParams({entity_uid:npc.entity_uid});
+            if(timelineId!==null)query.set('timeline_id',timelineId);
+            const data=await WorldAPI.json('/api/ai/npc-chat/history?'+query);
+            if(sequence!==openingChat || active.value!==npc || waiting.value)return false;
+            mergeHistory(data);
+          }
+          return !contactError.value;
+        },onStatus:state=>{if(!state.connected)contactError.value=state.error;}
+      });
+    });
 
     return {
-      page, chatSlide, loading, contacts, filteredContacts, activeGroup, inactiveGroup,
-      searchQ, active, messages, input, waiting, inputEl, timeLabel, debugInfo,
+      historyCursor, loadOlder, page, chatSlide, loading, contacts, filteredContacts, activeGroup, inactiveGroup,
+      searchQ, active, activeUnavailable, messages, input, waiting, inputEl, timeLabel, debugInfo, contactError, sendOnEnter,
       refreshContacts, openChat, goBack, send, emoWidth, trustColor,
     };
   }

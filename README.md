@@ -1,199 +1,272 @@
-> ⚠️ **项目状态：开发早期阶段 (Early Development)**
->
-> 本项目目前处于早期开发阶段，功能尚不完善，API 可能会发生重大变化。
-> **请勿在生产环境中使用！** 欢迎提交 Issue 或 Pull Request 参与贡献。
+# Apertus Mundus
 
-# 🌌Z.RIC — AI 驱动的 TRPG 引擎
+The application starts from `main.py` in the repository root.
 
-DM在环的半自动文字冒险推演模拟器。AI 实时生成多分支剧情、自动管理 NPC 情绪、语义检索知识库裁判规则、场景感知生图、投屏同步给玩家。
-只需要加载合适的剧本，无论是恋爱生活模拟还是规则怪谈剧本均能恰当推演。
+The root runtime now includes model-assisted state interpretation, state queries,
+three-valued logical conditions, versioned rules and evidence-backed Wiki records.
+See [State reasoning architecture and API](docs/STATE_REASONING.md) for configuration,
+commit semantics, operating limits and offline tests.
 
-## 🧠 Why Z.R.I.C
+A persistent narrative roleplaying workbench built with Apertus. A game master can
+explore candidate outcomes, expand a selected branch, and commit changes to a shared
+world with teams, maps, character identities, scoped knowledge and versioned saves.
 
-全称为 **Z**ero-boundary **R**oleplay **I**ntelligence **C**ore，中文名零界核心。发音大概是 Z-ric。
+Team: Apertus Mundus.
 
-## 💡 它能做什么
+## WHY APERTUS MUNDUS
 
-- **AI 推演**：输入玩家行动，AI 生成 2-4 个分支结果（含 HP/SAN 变化、物品获取、地图移动），支持流式输出
-- **多模型切换**：DeepSeek / Claude Opus 4.6 一键切换，请求级回退
-- **三级记忆**：L1 短期工作区（最近 8 次推演）→ L2 实体档案 → L3 向量长期记忆，自动折叠不丢失
-- **RAG 知识库**：上传世界观/规则文档，AI 推演时自动语义检索相关内容注入 prompt
-- **NPC 情绪状态机**：信任/恐惧/烦躁三轴及断点反应，NPC 会根据剧情走向产生记忆并改变态度
-- **NPC Persona 模式**：为 NPC 配置 MBTI 性格、怪癖与独立记忆，由 Claude 扮演角色实时对话
-- **空间感知地图**：房间/通道拓扑，AI 推演时知道"你在哪、旁边有什么"，自动生长新地点
-- **触发器系统**：scene / item / stat / ai 四种条件，hard 强制跳转 + soft 提示
-- **多时间线**：分支平行推演，独立记忆，可合并
-- **深入调查**：对当前场景一键 AI 扩写细节，结果实时推送至投屏端紫色框
-- **场景生图**：双图源支持——Kolors（硅基流动，免费）和 Doubao-Seedream-5.0-lite（豆包，收费）；自动从场景扩写内容提取上下文生成插图
-- **投屏系统**：WebSocket 实时推送场景文本/深入调查内容/图片/BGM 到玩家屏幕
-- **手机通讯录界面**：`phone.html`，模拟 NPC 联系人与角色短信对话
-- **剧本导入导出**：完整存档含向量索引，加载即用无需重建
+Inspired by the Apertus open model, Apertus Mundus aims to make AI-driven
+roleplaying a persistent world that a game master can run and shape. Player
+choices have consequences beyond the next paragraph: characters remember events,
+teams occupy real locations, and rules connect narrative decisions to world state.
 
-## 🚀 快速开始
+The workbench brings scene authoring, branching simulation and session management
+together. The GM explores possible outcomes and chooses what becomes part of the
+story; confirmed changes carry forward through entities, maps, knowledge and saves.
 
-### 方法一：直接下载运行（推荐）
+The UI design draws inspiration from the
+[official Hack Apertus website](https://hackapertus.ch/). Navy navigation, ivory
+reading surfaces and red action accents bring technical clarity to a workbench
+with the character of a narrative atlas.
 
-> 适合不熟悉命令行的用户，5 分钟内即可启动。
+## 💡 What It Can Do
 
-**前置要求**：安装 [Python 3.10+](https://www.python.org/downloads/)（安装时勾选 **Add Python to PATH**）
+- **Branching AI simulation:** Turn a player action into 2–4 candidate outcomes.
+  Stream the selected branch's full narrative, then commit its HP/SAN, inventory,
+  entity and map changes after preparation and expansion succeed.
+- **Apertus generation and configurable decisions:** Use Apertus for narrative
+  generation and NPC dialogue. Configure a separate decision provider and its
+  fallback path in Model Settings, including smaller Apertus or local Kev decisions
+  backed by the main Apertus service.
+- **Three-level memory:** Combine a short-term workspace of up to 10 recent records
+  within a context budget, entity profiles and memories, and retrievable long-term
+  memory. Older working records are archived with summaries and their source text.
+- **RAG and Encyclopedia:** Import worldbuilding and rule material, retrieve
+  relevant passages during simulation, and maintain Encyclopedia entries with
+  source revisions. Knowledge can be public, GM-only or scoped to a party.
+- **NPC emotions and Persona:** Track trust, fear and irritation, configure
+  breakpoint reactions, and give NPCs personality types, quirks and memories that
+  inform their responses and conversations.
+- **Spatial maps:** Connect rooms and passages to scenes, track party and entity
+  locations, and use spatial context during simulation. Selected branches can
+  discover or create locations and apply validated movement.
+- **Triggers:** Combine `scene`, `item`, `stat` and `ai` conditions with `hard`
+  navigation, `soft` prompts or `passive` effects to orchestrate story events.
+- **Multiple team timelines:** Run parties in one shared world with separate
+  scenes, locations and scoped memories, then merge timelines when their stories
+  reconnect.
+- **Further investigation:** Stream additional detail about the current scene
+  through Investigate Further and retain it in the scene history used for reports.
+- **Live updates and device access:** Push scene, investigation and BGM state over
+  WebSocket, pair devices through the connection page, and synchronize saved world
+  changes. The separate `phone.html` interface presents NPC contacts and dialogue
+  as phone conversations.
+- **Versioned saves and session reports:** Save world snapshots with characters,
+  timelines, maps, memories, knowledge and existing embeddings. Generate incremental
+  narrative reports from recorded scenes and download them as Markdown.
 
-1. 点击本页右上角 **Code → Download ZIP**，解压到任意文件夹
-2. 双击 `启动.bat`，浏览器会自动打开引擎界面，此时会弹出一个API Key配置窗口，在相应界面获取并复制上去即可。
+## Core Architecture
 
-API Key 获取：
-- DeepSeek（必填）：https://platform.deepseek.com/
-- 硅基流动（必填）：https://cloud.siliconflow.cn/
-- Anthropic（可选，用于 Claude 推演）：https://console.anthropic.com/
-- 豆包（可选，用于收费生图）：https://console.volcengine.com/ark
+The application code lives in the repository root. The frontend and Python modules below
+form one narrative workbench: `main.py` assembles the FastAPI application, AI modules
+prepare possible outcomes, and the world engine commits the chosen outcome. These
+are logical responsibilities within the application, not separate backend services.
 
----
+```mermaid
+flowchart TD
+    UI["index.html, phone.html, connect.html and frontend modules"]
+    MAIN["main.py: application entry point and router wiring"]
+    AI["agent.py + agent_operations.py: context and generation"]
+    PREP["selected_branches.py + npc_review.py: candidate preparation"]
+    COMMIT["scene_service.py + engine.py: validated scene commits"]
+    WORLD["world.py: stable identities, typed state and events"]
+    DOMAIN["entity_service.py, teams.py, map.py, spatial.py and trigger.py"]
+    MEMORY["memory_service.py: working and long-term memory"]
+    KNOWLEDGE["knowledge.py, rag.py and reranking.py: scoped retrieval"]
+    WIKI["wiki_compiler.py + wiki_jobs.py: derived Encyclopedia pages"]
+    PROVIDERS["providers.py: model calls and typed decision fallback"]
+    DB["database.py: shared SQLite connections and transactions"]
 
-### 方法二：命令行安装
-
-**环境要求**
-
-- Python 3.10+
-- DeepSeek API Key（必需，AI 推演核心）
-- 硅基流动 API Key（必需，用于 embedding 和免费生图）
-
-**安装**
-
-```bash
-git clone https://github.com/zRICGao/ZRIC-AI-TRPG-Engine.git
-cd ZRIC-AI-TRPG-Engine
-pip install -r requirements.txt
+    UI -->|"Commands and streamed responses"| MAIN
+    MAIN --> AI
+    MAIN --> COMMIT
+    MAIN --> DOMAIN
+    AI -->|"Prepare selected candidate"| PREP
+    AI -->|"Build context"| MEMORY
+    AI -->|"Retrieve permitted knowledge"| KNOWLEDGE
+    AI --> PROVIDERS
+    PREP --> PROVIDERS
+    COMMIT --> WORLD
+    COMMIT --> DOMAIN
+    COMMIT --> MEMORY
+    COMMIT -->|"Enqueue knowledge work"| WIKI
+    WIKI --> KNOWLEDGE
+    WIKI --> PROVIDERS
+    WORLD --> DB
+    DOMAIN --> DB
+    MEMORY --> DB
+    KNOWLEDGE --> DB
 ```
 
-**配置 API Key**
+### Module Responsibilities
 
-```bash
-cp .env.example .env
-```
+| Area | Main source modules | Responsibility |
+| --- | --- | --- |
+| Browser and API boundary | `index.html`, `phone.html`, `connect.html`, `frontend_api.js`, `frontend_sync.js` | GM interaction, NPC conversations, device access, HTTP requests, SSE consumption and revision-based refresh. |
+| Application assembly | `main.py`, `config_api.py`, `device_link.py` | Initialize the world database, configure modules, mount routers, expose settings and handle device pairing and live player updates. |
+| AI orchestration | `agent.py`, `agent_operations.py`, `inference_contracts.py`, `model_output.py` | Gather authoritative context, route actions, constrain candidate summaries and stream rendered prose. |
+| Candidate preparation | `selected_branches.py`, `npc_review.py`, `map_review.py` | Prepare only the selected draft, resolve NPC identities and additions, and review proposed map changes before expansion. |
+| Operation coordination | `summary_operations.py`, `expansion_operations.py` | Track request keys, cache completed results and lease in-flight work to avoid concurrent duplicate generation. |
+| World commits | `scene_service.py`, `engine.py`, `world.py`, `database.py` | Validate branch effects and world versions, apply changes transactionally, maintain stable entity IDs and record confirmed events. |
+| Domain rules | `entity_service.py`, `teams.py`, `map.py`, `spatial.py`, `map_effects.py`, `trigger.py` | Manage entities, party timelines, room topology, movement and trigger conditions and effects. |
+| Memory and retrieval | `memory_service.py`, `knowledge.py`, `rag.py`, `reranking.py` | Maintain working and archived memories, enforce knowledge visibility, and retrieve and rerank relevant context. |
+| Encyclopedia | `encyclopedia_api.py`, `wiki_compiler.py`, `wiki_jobs.py`, `wiki_service.py` | Edit source material, track revisions and provenance, and compile derived pages through background jobs. |
+| Providers and saves | `providers.py`, `decision_contracts.py`, `runtime_config.py`, `campaigns.py` | Configure model access, validate typed decision formats, apply provider fallback, and save or restore world snapshots. |
 
-编辑 `.env` 文件，填入你的 API Key：
+`entity.py`, `timeline.py` and `memory.py` are compatibility entry points that
+re-export the implementations in `entity_service.py`, `teams.py` and
+`memory_service.py` respectively.
 
-```
-# 必填
-DEEPSEEK_API_KEY=sk-你的key
-SILICONFLOW_API_KEY=sk-你的key
+### Main Simulation Path
 
-# 可选：填写后可切换为 Claude Opus 4.6 推演 / NPC Persona 对话
-ANTHROPIC_API_KEY=sk-ant-你的key
+1. **Generate candidates:** `/api/ai/dynamic-options/stream` enters through
+   `agent.py`. `agent_operations.py` builds scene, party, entity, spatial and scoped
+   knowledge context, calls the model and validates 2–4 summaries. Candidate nodes
+   and pending effects are saved as drafts; their proposed world effects are not
+   applied.
+2. **Prepare the selection:** `/api/ai/prepare-branch` delegates to
+   `selected_branches.py`. NPC and spatial review resolve the chosen draft against
+   the current world, with GM input when required.
+3. **Expand the narrative:** `/api/ai/expand-branch/stream` streams prose through
+   `agent_operations.py` and `model_output.py`. `expansion_operations.py` coordinates
+   the request. The result is saved on the draft without committing world events,
+   memories or trigger effects.
+4. **Commit the outcome:** `/api/game/commit-scene` enters `scene_service.py` and
+   delegates generated branches to `engine.py`. A transaction applies validated
+   effects through the world and domain modules, records the event and updates
+   memories and scene history. Request keys and world-state checks prevent repeated
+   or stale application; memory maintenance and Encyclopedia compilation follow
+   confirmed changes.
 
-# 可选：填写后可使用豆包 Seedream 收费生图
-DOUBAO_API_KEY=你的豆包key
-```
+## ✨ How to Use
 
-**启动**
+### 1. Load a Campaign
 
-```bash
+Start the application using the [quick start instructions](#quick-start), then open
+http://localhost:8000/index.html. Choose an entry under **Campaigns and Saves** and
+click **Load Campaign and Start**. **Model Settings** lets you configure and test
+the saved generation, decision and retrieval connections.
+
+The included examples provide different starting points:
+
+- **Mist Harbor Lighthouse - Public Demo:** A fictional lighthouse investigation.
+- **Blank Campaign:** An opening scene for authoring your own world.
+- **Limmat — The Forbidden River:** A hidden-world student adventure in Zurich
+  with two teams, authored rules, maps and reference material.
+
+Use these as demonstrations or starting points for your own campaigns.
+
+### 2. Run a Simulation
+
+Select a scene from **Scene Directory** or **Node Graph**. Under **Player Actions &
+Dynamic Simulation**, describe the player's action and click **Run Simulation**.
+The AI generates 2–4 candidate summaries whose proposed consequences can include
+HP/SAN changes, items gained or lost, movement, and new characters or entities.
+
+Choose a branch to continue. The workbench prepares that candidate, asks for NPC
+review when needed, and streams its expanded narrative. After expansion succeeds,
+it commits the selected scene and its world changes together. Generating candidate
+summaries alone does not apply their proposed consequences. If a request needs
+clarification, resolve it before continuing.
+
+### 3. Manage World Resources
+
+Use the workbench's task groups to keep the session and its reference material
+connected:
+
+- **Session Host:** Open **Timeline** to create parties, assign their scenes and
+  members, run independent simulations, inspect their memories or merge timelines.
+  Open **Map** to edit rooms and passages and inspect party and entity positions.
+- **World Information:** Use **Entities** for the world entity registry,
+  **Encyclopedia** for source material and compiled knowledge, **Memory Stream**
+  for session history, and **World Settings** for the campaign's foundation.
+- **Rule Orchestration:** Configure **Triggers**, or use **Edit Scenes and
+  Branches** to author scenes and their choices.
+
+Click **Investigate Further** on a scene to expand its details. Use **Connect
+Device** to open the connection page and, when LAN access is enabled, pair a phone
+using a QR link. Choose the responsive GM workbench or the separate NPC
+communication interface. Connected workbenches share saved world changes; local
+drafts remain on their device.
+
+### 4. Save and Resume
+
+Under **Session Host**, click **Save Game**. Choose **Overwrite Current Save**
+when a save is active, or **Create New Save** and enter a name for a separate
+snapshot. To resume, select that save under **Campaigns and Saves** on the launch
+screen and load it.
+
+Saves are stored as `campaigns/<save-name>/campaign.json` under the configured
+campaigns directory. The versioned snapshot includes scenes, characters, entities,
+timelines, maps, triggers, memories, knowledge records and existing embeddings.
+Loading restores this state and refreshes the retrieval cache. Rebuild embeddings
+if you change the embedding model.
+
+### 5. Generate a Session Report
+
+Under **Session Host**, open **Session Report** and click **Generate Epic Session
+Report**. The engine turns recorded scene snapshots, player actions and further
+investigation details into a Markdown narrative chapter. Review the result, then
+click **Download Markdown Document**.
+
+Reports normally cover new scene records since the previous successful generation.
+When there are no new records, the interface offers regeneration. Each generated
+report is also written to the server's configured reports directory (`battle_report/`
+by default). These Markdown files are stored separately from game saves.
+
+## Quick start
+
+### Run Python directly
+
+Install the dependencies and copy `.env.example` to `.env`. Set the Apertus
+endpoint and any credentials needed by the model and retrieval services.
+
+```sh
+python -m pip install -r requirements.txt
 python main.py
 ```
 
----
+The launcher opens the workbench in your browser. On Windows, you can also run
+`启动 Apertus Mundus.cmd`. To try the bundled lighthouse scenario, copy
+`data/demo/` to `campaigns/demo/` and load it under **Campaigns and Saves**.
 
-浏览器会自动打开 `http://127.0.0.1:8000`。如果没有自动打开，手动访问该地址。
+### Run Docker Compose
 
-| 页面 | 地址 | 用途 |
-|---|---|---|
-| GM 控制台 | `http://127.0.0.1:8000` | 主操作界面 |
-| 投屏端 | `http://127.0.0.1:8000/player.html` | 玩家大屏 |
-| 通讯录 | `http://127.0.0.1:8000/phone.html` | NPC 短信模拟 |
+Use `make run-remote` to run the app and its three local helper services
+against an external Apertus endpoint. Copy `.env.docker.example` to
+`.env.docker` and set `LLM_NAME`, `LLM_BASE_URL` and, if required,
+`LLM_API_KEY`.
 
-## 🛡️ 项目结构
+Use `make run` for local Apertus v1.5 8B with an NVIDIA GPU and the NVIDIA
+Container Toolkit. Request access to [Apertus v1.5 8B][apertus-8b] on Hugging
+Face and export a read token as `HF_TOKEN` before running the target for the
+first time. This target prepares the model cache and starts the local model and
+the three CPU helper services. Initial setup requires network access and
+sufficient disk, RAM, and VRAM for the models.
 
-```
-nexus-rpg-engine/
-├── main.py          # 编排层：App 实例、剧本管理、模块挂载（1729 行）
-├── agent.py         # AI 推演核心：多模型、prompt 构建、流式输出（1509 行）
-├── trigger.py       # 触发器：scene/item/stat/ai 四种条件（480 行）
-├── rag.py           # 向量知识库：切片、embedding、语义检索（547 行）
-├── entity.py        # 世界实体：NPC 情绪状态机、AI 提取（435 行）
-├── memory.py        # 三级记忆：L1 工作区、折叠、L3 淘汰（302 行）
-├── map.py           # 空间地图：房间/通道、移动、自动生长（418 行）
-├── timeline.py      # 多时间线：CRUD、合并、独立记忆（173 行）
-├── logger.py        # 统一日志：控制台 + 文件双输出（41 行）
-├── index.html       # GM 控制台：Vue 3 单页应用（4250 行）
-├── player.html      # 投屏端：WebSocket 实时同步（448 行）
-├── phone.html       # 通讯录：NPC 短信模拟界面（555 行）
-├── .env.example     # API Key 配置模板
-├── requirements.txt # Python 依赖
-└── campaigns/       # 剧本文件夹（含示例及存档）
-    ├── 盘步山规则怪谈/
-    ├── 苏黎世恋曲/
-    ├── 空白剧本/
-    └── ...
-```
+Docker serves the workbench at <http://localhost:8000/index.html> and seeds the
+CC0 lighthouse scenario on a fresh volume. Use `make stop` to stop the
+containers and keep the volume. See the [Docker guide](docs/DOCKER.md) for
+configuration and validation commands.
 
-## ✨ 使用流程
+## Documentation
 
-### 1. 加载剧本
+- [Docker guide](docs/DOCKER.md)
+- [State reasoning](docs/STATE_REASONING.md)
+- [State reasoning benchmark](docs/STATE_REASONING_BENCHMARK.md)
+- [Deployment and architecture report (October 2026)](technical_report.md)
+- [Lighthouse demo licence](data/demo/LICENSE.md)
 
-启动后在左侧「选择剧本/存档」下拉框中选择剧本，点击「加载」。项目附带了多个示例剧本，包括规则怪谈「盘步山规则怪谈」和恋爱模拟「苏黎世恋曲」等（内容均不完整，仅作演示）。
+Source code: [Apache-2.0](LICENSE). Model weights retain their upstream licences.
 
-### 2. 开始推演
-
-选中一个场景节点，在右侧「AI 推演」面板输入玩家的行动描述，点击「推演」。AI 会生成 2-3 个分支结果，每个分支包含：
-
-- 剧情文本（流式输出）
-- HP / SAN 变化
-- 物品获取/失去
-- 地图移动指令
-- 新 NPC 生成
-
-点击合适的分支，副作用会自动执行，场景叙事自动扩写。
-
-### 3. 深入调查与生图
-
-在场景面板点击「深入调查」，AI 对当前场景骨架扩写细节，结果会实时推送到投屏端的紫色信息框。点击「生图」可根据扩写内容自动生成场景插图（免费用 Kolors，收费用豆包 Seedream）。
-
-### 4. 投屏给玩家
-
-推演或生图完成后，场景文本、深入调查内容、插图和 BGM 通过 WebSocket 实时同步到 `player.html`，玩家无需刷新页面。
-
-### 5. 存档
-
-点击顶部「存档」按钮，输入自定义名字，存档保存到 `campaigns/` 文件夹（含完整向量索引，下次加载无需重建）。
-
-## 🏗️ 技术架构
-
-- **后端**：FastAPI + SQLite（WAL 模式）+ 8 个业务模块
-- **前端**：Vue 3 + Tailwind CSS（CDN，零构建）
-- **AI 推演**：DeepSeek Chat / Claude Opus 4.6（OpenAI 兼容协议，一键切换）
-- **Embedding**：硅基流动 BGE-M3（1024 维）
-- **生图**：硅基流动 Kwai-Kolors（免费）/ 火山方舟 Doubao-Seedream-5.0-lite（收费）
-- **通信**：REST + SSE 流式 + WebSocket 投屏
-
-## 🌍 局域网联机
-
-如果想让同一局域网内的玩家访问投屏端：
-
-1. 查看你的局域网 IP（Windows: `ipconfig`，Mac/Linux: `ifconfig`）
-2. 在 `.env` 中添加：
-   ```
-   ALLOWED_ORIGINS=http://你的IP:8000
-   ```
-3. 将 `main.py` 最后一行的 `host="127.0.0.1"` 改为 `host="0.0.0.0"`
-4. 玩家访问 `http://你的IP:8000/player.html`
-
-## 🎮 怎么玩
-
-该引擎的主要运作模式：人负责构造基本规则和主世界观（背景故事、主要人物、主线、地图等），然后由 AI 承接玩家的自由行动推演剧情走向，摆脱传统电脑游戏的有限分支。
-
-**触发器是收束时间线的关键**——在关键节点设置触发器，可以引导 AI 不过于发散，推动玩家走向「正确」的叙事节点（场景转换、软提示、结局触发等）。
-
-本项目仍处于早期 Demo 阶段，存在大量不足和各种性能限制。欢迎提供各种形式的宝贵建议和帮助。
-
-## 📝 许可证
-
-使用 GPL v3 协议，详见 [LICENSE](LICENSE) 文件。
-
-## ⚡ 致谢
-
-- CTO: Claude　项目经理: Gemini　档案: DeepSeek　志愿者: 硅基流动
-- 部分 BGM 资源来自 [Soundimage.org](https://soundimage.org/)（Eric Matyas），使用时请注明出处
-- 盘步山剧本来自 抖音：汤姆要哈气了
-
----
-
-## "世界已就绪，你准备好投掷骰子了吗？" 🎲
+[apertus-8b]: https://huggingface.co/swiss-ai/Apertus-v1.5-8B

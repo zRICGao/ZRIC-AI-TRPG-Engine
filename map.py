@@ -1,12 +1,14 @@
+from database import connect_db, atomic
+from providers import generation, parse_object
 """
-Z.R.I.C 引擎 — 地图系统模块 (map.py)
+APERTUS-MUNDUS 引擎 — 地图系统模块 (map.py)
 独立的 FastAPI APIRouter，包含地图的全部数据模型、数据库操作、REST API 和辅助函数。
 由 main.py 通过 app.include_router(map_router) 挂载。
 """
 
 import fastapi
 from fastapi import APIRouter
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import sqlite3
 import json
 import os
@@ -33,11 +35,8 @@ def set_db_file(path: str):
     _db_file = path
 
 def get_db_connection():
-    conn = sqlite3.connect(_db_file, timeout=10)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=10000")
-    return conn
+    return connect_db(_db_file)
+
 
 @contextmanager
 def safe_db():
@@ -92,6 +91,10 @@ def init_map_tables():
     except sqlite3.OperationalError: pass
     try: cursor.execute("ALTER TABLE map_edges ADD COLUMN edge_type TEXT NOT NULL DEFAULT 'normal'")
     except sqlite3.OperationalError: pass
+    try: cursor.execute("ALTER TABLE map_rooms ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'")
+    except sqlite3.OperationalError: pass
+    try: cursor.execute("ALTER TABLE map_edges ADD COLUMN discovered INTEGER NOT NULL DEFAULT 1")
+    except sqlite3.OperationalError: pass
 
     conn.commit()
     conn.close()
@@ -112,6 +115,8 @@ class MapRoomCreateRequest(BaseModel):
     color:       str    = "#1e3a2f"
     node_id:     int | None = None
     floor:       int    = 1
+    aliases:     list[str] = Field(default_factory=list)
+    expected_token: str | None = None
 
 class MapRoomUpdateRequest(BaseModel):
     label:       str
@@ -124,6 +129,8 @@ class MapRoomUpdateRequest(BaseModel):
     color:       str
     node_id:     int | None = None
     floor:       int = 1
+    aliases:     list[str] | None = None
+    expected_token: str | None = None
 
 class MapEdgeCreateRequest(BaseModel):
     map_id:    int   = 1
@@ -133,12 +140,16 @@ class MapEdgeCreateRequest(BaseModel):
     locked:    bool  = False
     key_item:  str   = ""
     edge_type: str   = "normal"
+    discovered: bool = True
+    expected_token: str | None = None
 
 class MapEdgeUpdateRequest(BaseModel):
     label:     str
     locked:    bool
     key_item:  str
     edge_type: str = "normal"
+    discovered: bool | None = None
+    expected_token: str | None = None
 
 class MapAutoRoomRequest(BaseModel):
     """推演完成后自动生长地图用"""
@@ -147,12 +158,19 @@ class MapAutoRoomRequest(BaseModel):
     label:          str
     node_id:        int
     description:    str = ""
+    current_node_id: int | None = None
+    timeline_id: int | None = None
+    operation_key: str | None = Field(default=None, min_length=1, max_length=200)
+    floor: int | None = None
+    edge_type: str = 'normal'
+    enter: bool = False
+    aliases: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------
 # 辅助函数（供 main.py 的 AI 推演上下文调用）
 # ---------------------------------------------------------
-def get_map_context(conn, room_id: int | None) -> str:
+def get_map_context(conn, room_id: int | None, query: str = '') -> str:
     """
     读取当前房间及其相邻房间，生成供 AI 推演使用的空间感知文本。
     room_id 为 None 或房间不存在时返回空字符串（零影响）。
@@ -165,7 +183,7 @@ def get_map_context(conn, room_id: int | None) -> str:
         return ""
 
     floor = room["floor"] if "floor" in room.keys() else 1
-    lines = [f"当前位置：{room['label']}（第{floor}层，{room['description'] or '无额外描述'}）"]
+    lines = [f"当前位置：[room_id={room['id']},map_id={room['map_id']}] {room['label']}（第{floor}层，{room['description'] or '无额外描述'}）"]
 
     # 相邻房间（双向边），含 edge_type
     edges = conn.execute(
@@ -179,15 +197,17 @@ def get_map_context(conn, room_id: int | None) -> str:
     neighbor_descs = []
     for e in edges:
         nb = conn.execute(
-            "SELECT label, state, floor FROM map_rooms WHERE id=?",
+            "SELECT id,label, state, floor FROM map_rooms WHERE id=?",
             (e["neighbor_id"],)
         ).fetchone()
         if not nb:
             continue
 
+        if not e['discovered']:
+            continue  # Unrevealed connections are available to the GM review, not as known exits.
         lock_note  = f"（上锁，需：{e['key_item']}）" if e["locked"] else ""
         dir_note   = f"{e['label']}→" if e["label"] else "→"
-        state_map  = {"unknown": "未探索", "explored": "已探索",
+        state_map  = {"unknown": "尚未发现", "discovered": "已发现未进入", "explored": "已探索",
                       "locked": "封锁", "active": "当前"}
         nb_state   = state_map.get(nb["state"], nb["state"])
         nb_floor   = nb["floor"] if "floor" in nb.keys() else 1
@@ -201,88 +221,60 @@ def get_map_context(conn, room_id: int | None) -> str:
                 "portal":   f"传送门（→第{nb_floor}层）",
             }.get(etype, f"通道（{direction}至第{nb_floor}层）")
             neighbor_descs.append(
-                f"{dir_note}{nb['label']}[{type_label}]（{nb_state}）{lock_note}"
+                f"[room_id={nb['id']},edge_id={e['id']}] {dir_note}{nb['label']}[{type_label}]（{nb_state}）{lock_note}"
             )
         else:
             neighbor_descs.append(
-                f"{dir_note}{nb['label']}（{nb_state}）{lock_note}"
+                f"[room_id={nb['id']},edge_id={e['id']}] {dir_note}{nb['label']}（{nb_state}）{lock_note}"
             )
 
     if neighbor_descs:
         lines.append("可通往：" + " / ".join(neighbor_descs))
     else:
-        lines.append("此处是死胡同，没有其他出口。")
+        lines.append("尚无已发现的登记通道；不能据此认定为死胡同。未登记的新区域必须审核。")
 
     # 同一地图同一楼层的已知状态
     known = conn.execute(
-        "SELECT label, state, floor FROM map_rooms "
+        "SELECT id,label,description,aliases,state,floor FROM map_rooms "
         "WHERE map_id=? AND id!=? AND state!='unknown' ORDER BY floor, id",
         (room["map_id"], room_id)
     ).fetchall()
     if known:
+        text=query.lower()
+        known=sorted(known,key=lambda r:(-sum(10 for label in [r['label'],*json.loads(r['aliases'])] if label.lower() in text),
+                                         r['floor']!=floor,r['id']))
         grouped = {}
-        for r in known[:12]:
+        for r in known[:20]:
             fl = r["floor"] if "floor" in r.keys() else 1
-            grouped.setdefault(fl, []).append(f"{r['label']}[{r['state']}]")
+            grouped.setdefault(fl, []).append(f"[room_id={r['id']}] {r['label']}[{r['state']}]")
         parts = []
         for fl in sorted(grouped):
             prefix = f"第{fl}层：" if len(grouped) > 1 else ""
             parts.append(prefix + " / ".join(grouped[fl]))
         lines.append("已知地图状态：" + " | ".join(parts))
+        lines.append('以上为相关地点摘要；未列出的地点不代表不存在，新增区域会另行检索完整地图审核。')
 
     return "\n".join(lines)
 
 
 def auto_place_room(conn, map_id: int, parent_room_id: int,
-                    label: str, node_id: int, description: str = "") -> int | None:
-    """
-    推演时自动在父房间旁边生长一个新房间。
-    按 右→下→左→上 四个方向依次尝试，找到空位后插入。
-    返回新房间 id，无法放置时返回 None（静默失败）。
-    """
-    parent = conn.execute(
-        "SELECT x, y, w, h FROM map_rooms WHERE id=?", (parent_room_id,)
-    ).fetchone()
-    if not parent:
-        return None
-
-    GRID = 40
-    W, H = 120, 80
-    GAP  = GRID
-
-    offsets = [
-        ( parent["w"] + GAP,  0            ),
-        ( 0,                  parent["h"] + GAP),
-        (-(W + GAP),          0            ),
-        ( 0,                 -(H + GAP)    ),
-    ]
-
-    import math
-    for dx, dy in offsets:
-        nx = round((parent["x"] + dx) / GRID) * GRID
-        ny = round((parent["y"] + dy) / GRID) * GRID
-        clash = conn.execute(
-            "SELECT id FROM map_rooms WHERE map_id=? "
-            "AND x < ? AND x+w > ? AND y < ? AND y+h > ?",
-            (map_id, nx + W, nx, ny + H, ny)
-        ).fetchone()
-        if not clash:
-            cur = conn.execute(
-                "INSERT INTO map_rooms "
-                "(map_id, label, x, y, w, h, description, state, node_id) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
-                (map_id, label[:30], nx, ny, W, H,
-                 description[:200], "unknown", node_id)
-            )
-            new_id = cur.lastrowid
-            conn.execute(
-                "INSERT INTO map_edges (map_id, from_id, to_id) VALUES (?,?,?)",
-                (map_id, parent_room_id, new_id)
-            )
-            conn.commit()
-            return new_id
-
-    return None
+                    label: str, node_id: int | None, description: str = "", *,
+                    floor: int | None = None, edge_type: str = 'normal', aliases=None) -> int:
+    from spatial import room_record, placement, validate_room, EDGE_TYPES, aliases as clean_aliases, bind_scene
+    parent = room_record(conn, parent_room_id, map_id)
+    floor = parent['floor'] if floor is None else floor
+    validate_room({'label': label, 'floor': floor, 'map_id': map_id, 'aliases': aliases or []})
+    if edge_type not in EDGE_TYPES or (floor != parent['floor'] and edge_type == 'normal'):
+        raise ValueError('跨楼层区域须明确指定楼梯、电梯或传送门')
+    x, y = placement(conn, map_id, parent_room_id, floor)
+    uid = conn.execute('INSERT INTO map_rooms(map_id,label,x,y,w,h,description,state,node_id,floor,aliases) '
+                       'VALUES(?,?,?,?,120,80,?,?,?,?,?)',
+                       (map_id,label.strip(),x,y,description[:2000],'discovered',node_id or None,floor,
+                        json.dumps(clean_aliases(aliases or []),ensure_ascii=False))).lastrowid
+    conn.execute('INSERT INTO map_edges(map_id,from_id,to_id,edge_type,discovered) VALUES(?,?,?,?,1)',
+                 (map_id,parent_room_id,uid,edge_type))
+    if node_id: bind_scene(conn,node_id,uid)
+    return uid
 
 
 # ---------------------------------------------------------
@@ -296,205 +288,222 @@ def export_map_data(conn) -> dict:
     edges = [dict(e) for e in conn.execute(
         "SELECT * FROM map_edges ORDER BY id"
     ).fetchall()]
-    return {"map_rooms": rooms, "map_edges": edges}
+    bindings=[dict(r) for r in conn.execute('SELECT * FROM scene_locations ORDER BY node_id')]
+    return {"map_rooms": rooms, "map_edges": edges, "scene_locations":bindings}
+
+
+def validate_import(conn, data):
+    from spatial import validate_room, EDGE_TYPES
+    if not isinstance(data,dict) or not isinstance(data.get('map_rooms'),list) or not isinstance(data.get('map_edges'),list):
+        raise ValueError('地图文件必须包含房间和通道列表')
+    rooms, edges, ids, pairs = [], [], {}, set()
+    for source in data['map_rooms']:
+        if not isinstance(source,dict) or type(source.get('id')) is not int or source['id'] <= 0:
+            raise ValueError('导入地点必须有有效的唯一ID')
+        room = MapRoomCreateRequest.model_validate({**source,'aliases':json.loads(source.get('aliases','[]')) if isinstance(source.get('aliases',[]),str) else source.get('aliases',[])}).model_dump()
+        room['id'] = source['id']; validate_room(room)
+        if room['id'] in ids: raise ValueError('地图包含重复地点ID')
+        if room.get('node_id') and not conn.execute('SELECT id FROM nodes WHERE id=?',(room['node_id'],)).fetchone():
+            raise ValueError('导入地图引用了不存在的剧情节点')
+        ids[room['id']] = room; rooms.append(room)
+    edge_ids=set()
+    for source in data['map_edges']:
+        edge = MapEdgeCreateRequest.model_validate(source).model_dump()
+        uid=source.get('id')
+        if uid is not None and (type(uid) is not int or uid<=0 or uid in edge_ids):
+            raise ValueError('地图包含无效或重复通道ID')
+        edge_ids.add(uid)
+        a,b=ids.get(edge['from_id']),ids.get(edge['to_id'])
+        if not a or not b or a['id']==b['id'] or a['map_id']!=edge['map_id'] or b['map_id']!=edge['map_id']:
+            raise ValueError('通道端点不存在、重复或不属于同一地图')
+        if edge['edge_type'] not in EDGE_TYPES or (a['floor']!=b['floor'] and edge['edge_type']=='normal'):
+            raise ValueError('跨楼层通道须明确指定楼梯、电梯或传送门')
+        pair=tuple(sorted((a['id'],b['id'])))
+        if pair in pairs: raise ValueError('地图包含重复通道')
+        pairs.add(pair); edge['id']=uid; edges.append(edge)
+    bindings=data.get('scene_locations',[])
+    if not isinstance(bindings,list): raise ValueError('剧情地点绑定必须为列表')
+    seen=set()
+    for binding in bindings:
+        if not isinstance(binding,dict) or type(binding.get('node_id')) is not int or binding.get('room_id') not in ids:
+            raise ValueError('剧情地点绑定引用无效')
+        if binding['node_id'] in seen or not conn.execute('SELECT id FROM nodes WHERE id=?',(binding['node_id'],)).fetchone():
+            raise ValueError('剧情地点绑定重复或剧情节点不存在')
+        seen.add(binding['node_id'])
+    return rooms,edges
 
 
 def import_map_data(conn, data: dict):
-    """从 map.json 字典导入地图数据。调用前应先清空旧数据。"""
-    cursor = conn.cursor()
-    for rm in data.get("map_rooms", []):
-        cursor.execute(
-            "INSERT INTO map_rooms (id, map_id, label, x, y, w, h, description, state, color, node_id, floor) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (rm.get("id"), rm.get("map_id", 1), rm.get("label", ""),
-             rm.get("x", 0), rm.get("y", 0),
-             rm.get("w", 120), rm.get("h", 80),
-             rm.get("description", ""), rm.get("state", "unknown"),
-             rm.get("color", "#1e3a2f"), rm.get("node_id"),
-             rm.get("floor", 1))
-        )
-    for eg in data.get("map_edges", []):
-        cursor.execute(
-            "INSERT INTO map_edges (id, map_id, from_id, to_id, label, locked, key_item, edge_type) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (eg.get("id"), eg.get("map_id", 1),
-             eg.get("from_id"), eg.get("to_id"),
-             eg.get("label", ""), eg.get("locked", 0),
-             eg.get("key_item", ""), eg.get("edge_type", "normal"))
-        )
-    conn.commit()
+    from spatial import aliases,bind_scene
+    rooms,edges=validate_import(conn,data)
+    for rm in rooms:
+        conn.execute('INSERT INTO map_rooms(id,map_id,label,x,y,w,h,description,state,color,node_id,floor,aliases) '
+                     'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                     (rm['id'],rm['map_id'],rm['label'].strip(),rm['x'],rm['y'],rm['w'],rm['h'],rm['description'],
+                      rm['state'],rm['color'],rm['node_id'] or None,rm['floor'],json.dumps(aliases(rm['aliases']),ensure_ascii=False)))
+        if rm['node_id']: bind_scene(conn,rm['node_id'],rm['id'])
+    for eg in edges:
+        conn.execute('INSERT INTO map_edges(id,map_id,from_id,to_id,label,locked,key_item,edge_type,discovered) '
+                     'VALUES(?,?,?,?,?,?,?,?,?)',
+                     (eg['id'],eg['map_id'],eg['from_id'],eg['to_id'],eg['label'],int(eg['locked']),eg['key_item'],eg['edge_type'],int(eg['discovered'])))
+    for binding in data.get('scene_locations',[]): bind_scene(conn,binding['node_id'],binding['room_id'])
 
 
 def clear_map_data(conn):
-    """清空地图数据表。"""
-    conn.execute("DELETE FROM map_rooms")
-    conn.execute("DELETE FROM map_edges")
+    from spatial import clear_room_references
+    clear_room_references(conn)
+    conn.execute('DELETE FROM map_edges')
+    conn.execute('DELETE FROM map_rooms')
+    # IDs are never recycled: stale clients must not accidentally select a different place.
+
+
+@contextmanager
+def editing(expected_token=None):
+    from world import state_token
     try:
-        conn.execute("UPDATE sqlite_sequence SET seq=0 WHERE name='map_rooms'")
-        conn.execute("UPDATE sqlite_sequence SET seq=0 WHERE name='map_edges'")
-    except sqlite3.OperationalError:
-        pass
-    conn.commit()
+        with safe_db() as conn, atomic(conn):
+            if expected_token and expected_token != state_token(conn):
+                raise fastapi.HTTPException(409,'地图已变化，请刷新后重试；本次修改未保存')
+            yield conn
+    except (ValueError,KeyError,TypeError,sqlite3.IntegrityError) as exc:
+        raise fastapi.HTTPException(422,str(exc)) from exc
 
 
-# ---------------------------------------------------------
-# REST API 端点
-# ---------------------------------------------------------
-@map_router.get("/api/map/rooms")
-def map_get_rooms(map_id: int = 1):
-    conn = get_db_connection()
-    rooms = [dict(r) for r in conn.execute(
-        "SELECT * FROM map_rooms WHERE map_id=? ORDER BY floor, id", (map_id,)
-    ).fetchall()]
-    edges = [dict(e) for e in conn.execute(
-        "SELECT * FROM map_edges WHERE map_id=? ORDER BY id", (map_id,)
-    ).fetchall()]
-    for r in rooms:
-        r.setdefault("floor", 1)
-    for e in edges:
-        e.setdefault("edge_type", "normal")
-    conn.close()
-    floors = sorted(set(r["floor"] for r in rooms)) or [1]
-    return {"status": "success", "rooms": rooms, "edges": edges, "floors": floors}
+@map_router.get('/api/map/rooms')
+def map_get_rooms(map_id: int=1):
+    from world import state_token
+    with safe_db() as conn:
+        rooms=[dict(r) for r in conn.execute('SELECT * FROM map_rooms WHERE map_id=? ORDER BY floor,id',(map_id,))]
+        edges=[dict(r) for r in conn.execute('SELECT * FROM map_edges WHERE map_id=? ORDER BY id',(map_id,))]
+        return {'status':'success','rooms':rooms,'edges':edges,'floors':sorted({r['floor'] for r in rooms}) or [1],
+                'current_room_id': __import__('spatial').current_room(conn),
+                'state_token':state_token(conn)}
 
 
-@map_router.post("/api/map/rooms")
-def map_create_room(req: MapRoomCreateRequest):
-    conn = get_db_connection()
-    cur = conn.execute(
-        "INSERT INTO map_rooms (map_id,label,x,y,w,h,description,state,color,node_id,floor) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        (req.map_id, req.label[:40], req.x, req.y, req.w, req.h,
-         req.description[:300], req.state, req.color[:20], req.node_id, req.floor)
-    )
-    new_id = cur.lastrowid
-    conn.commit(); conn.close()
-    return {"status": "success", "id": new_id}
+@map_router.post('/api/map/rooms')
+def map_create_room(req:MapRoomCreateRequest):
+    from spatial import validate_room,aliases,bind_scene
+    with editing(req.expected_token) as conn:
+        validate_room(req.model_dump())
+        uid=conn.execute('INSERT INTO map_rooms(map_id,label,x,y,w,h,description,state,color,node_id,floor,aliases) '
+                         'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                         (req.map_id,req.label.strip(),req.x,req.y,req.w,req.h,req.description,req.state,req.color,
+                          req.node_id or None,req.floor,json.dumps(aliases(req.aliases),ensure_ascii=False))).lastrowid
+        if req.node_id: bind_scene(conn,req.node_id,uid)
+    return {'status':'success','id':uid}
 
 
-@map_router.put("/api/map/rooms/{room_id}")
-def map_update_room(room_id: int, req: MapRoomUpdateRequest):
-    conn = get_db_connection()
-    conn.execute(
-        "UPDATE map_rooms SET label=?,x=?,y=?,w=?,h=?,description=?,state=?,color=?,node_id=?,floor=? "
-        "WHERE id=?",
-        (req.label[:40], req.x, req.y, req.w, req.h,
-         req.description[:300], req.state, req.color[:20], req.node_id, req.floor, room_id)
-    )
-    conn.commit(); conn.close()
-    return {"status": "success"}
+@map_router.put('/api/map/rooms/{room_id}')
+def map_update_room(room_id:int,req:MapRoomUpdateRequest):
+    from spatial import validate_room,aliases,room_record,bind_scene
+    with editing(req.expected_token) as conn:
+        old=room_record(conn,room_id)
+        data={**req.model_dump(),'map_id':old['map_id'],'aliases':req.aliases if req.aliases is not None else aliases(old['aliases'])}
+        validate_room(data)
+        if req.floor!=old['floor']:
+            for edge in conn.execute('SELECT * FROM map_edges WHERE from_id=? OR to_id=?',(room_id,room_id)):
+                other=room_record(conn,edge['to_id'] if edge['from_id']==room_id else edge['from_id'])
+                if other['floor']!=req.floor and edge['edge_type']=='normal':
+                    raise ValueError('请先把跨楼层连接改为楼梯、电梯或传送门')
+        labels=aliases(data['aliases'])
+        if req.label!=old['label'] and old['label'] not in labels: labels.append(old['label'])
+        conn.execute('UPDATE map_rooms SET label=?,x=?,y=?,w=?,h=?,description=?,state=?,color=?,node_id=?,floor=?,aliases=? WHERE id=?',
+                     (req.label.strip(),req.x,req.y,req.w,req.h,req.description,req.state,req.color,req.node_id or None,
+                      req.floor,json.dumps(labels,ensure_ascii=False),room_id))
+        conn.execute('UPDATE world_entities SET location=? WHERE room_id=?',(req.label.strip(),room_id))
+        if old['node_id'] and old['node_id']!=req.node_id:
+            conn.execute('DELETE FROM scene_locations WHERE node_id=? AND room_id=?',(old['node_id'],room_id))
+        if req.node_id: bind_scene(conn,req.node_id,room_id)
+    return {'status':'success'}
 
 
-@map_router.delete("/api/map/rooms/{room_id}")
-def map_delete_room(room_id: int):
-    conn = get_db_connection()
-    conn.execute("DELETE FROM map_rooms WHERE id=?", (room_id,))
-    conn.execute("DELETE FROM map_edges WHERE from_id=? OR to_id=?", (room_id, room_id))
-    conn.commit(); conn.close()
-    return {"status": "success"}
+@map_router.delete('/api/map/rooms/{room_id}')
+def map_delete_room(room_id:int,expected_token:str|None=None):
+    from spatial import clear_room_references,room_record
+    with editing(expected_token) as conn:
+        room_record(conn,room_id); clear_room_references(conn,[room_id])
+        conn.execute('DELETE FROM map_edges WHERE from_id=? OR to_id=?',(room_id,room_id))
+        conn.execute('DELETE FROM map_rooms WHERE id=?',(room_id,))
+    return {'status':'success'}
 
 
-@map_router.post("/api/map/edges")
-def map_create_edge(req: MapEdgeCreateRequest):
-    conn = get_db_connection()
-    exists = conn.execute(
-        "SELECT id FROM map_edges WHERE map_id=? AND "
-        "((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))",
-        (req.map_id, req.from_id, req.to_id, req.to_id, req.from_id)
-    ).fetchone()
-    if exists:
-        conn.close()
-        return {"status": "exists", "id": exists["id"]}
-    cur = conn.execute(
-        "INSERT INTO map_edges (map_id,from_id,to_id,label,locked,key_item,edge_type) "
-        "VALUES (?,?,?,?,?,?,?)",
-        (req.map_id, req.from_id, req.to_id,
-         req.label[:40], int(req.locked), req.key_item[:60], req.edge_type)
-    )
-    new_id = cur.lastrowid
-    conn.commit(); conn.close()
-    return {"status": "success", "id": new_id}
+@map_router.post('/api/map/edges')
+def map_create_edge(req:MapEdgeCreateRequest):
+    from spatial import validate_edge
+    with editing(req.expected_token) as conn:
+        validate_edge(conn,req.map_id,req.from_id,req.to_id,req.edge_type)
+        exists=conn.execute('SELECT id FROM map_edges WHERE (from_id=? AND to_id=?) OR (from_id=? AND to_id=?)',
+                             (req.from_id,req.to_id,req.to_id,req.from_id)).fetchone()
+        if exists: return {'status':'exists','id':exists['id']}
+        uid=conn.execute('INSERT INTO map_edges(map_id,from_id,to_id,label,locked,key_item,edge_type,discovered) '
+                         'VALUES(?,?,?,?,?,?,?,?)',
+                         (req.map_id,req.from_id,req.to_id,req.label,int(req.locked),req.key_item,req.edge_type,int(req.discovered))).lastrowid
+    return {'status':'success','id':uid}
 
 
-@map_router.put("/api/map/edges/{edge_id}")
-def map_update_edge(edge_id: int, req: MapEdgeUpdateRequest):
-    conn = get_db_connection()
-    conn.execute(
-        "UPDATE map_edges SET label=?,locked=?,key_item=?,edge_type=? WHERE id=?",
-        (req.label[:40], int(req.locked), req.key_item[:60], req.edge_type, edge_id)
-    )
-    conn.commit(); conn.close()
-    return {"status": "success"}
+@map_router.put('/api/map/edges/{edge_id}')
+def map_update_edge(edge_id:int,req:MapEdgeUpdateRequest):
+    from spatial import validate_edge
+    with editing(req.expected_token) as conn:
+        edge=conn.execute('SELECT * FROM map_edges WHERE id=?',(edge_id,)).fetchone()
+        if not edge: raise fastapi.HTTPException(404,'通道不存在')
+        validate_edge(conn,edge['map_id'],edge['from_id'],edge['to_id'],req.edge_type)
+        conn.execute('UPDATE map_edges SET label=?,locked=?,key_item=?,edge_type=?,discovered=? WHERE id=?',
+                     (req.label,int(req.locked),req.key_item,req.edge_type,int(req.discovered) if req.discovered is not None else edge['discovered'],edge_id))
+    return {'status':'success'}
 
 
-@map_router.post("/api/map/move")
-def map_move_to_room(room_id: int, timeline_id: int | None = None):
-    """
-    玩家移动到指定房间，更新当前位置并标记为已探索。
-    timeline_id 不为空时只更新该时间线的坐标（分头行动模式）；
-    为空时更新全局 current_room_id（主线模式）。
-    """
-    conn = get_db_connection()
-    room = conn.execute("SELECT * FROM map_rooms WHERE id=?", (room_id,)).fetchone()
-    if not room:
-        conn.close()
-        raise fastapi.HTTPException(status_code=404, detail="房间不存在")
-    conn.execute("UPDATE map_rooms SET state='explored' WHERE id=?", (room_id,))
-    if timeline_id:
-        conn.execute(
-            "UPDATE timelines SET current_room_id=? WHERE id=?", (room_id, timeline_id)
-        )
-    else:
-        conn.execute(
-            "INSERT OR REPLACE INTO system_state (key,value) VALUES ('current_room_id',?)",
-            (str(room_id),)
-        )
-    conn.commit(); conn.close()
-    return {"status": "success", "room_id": room_id, "label": room["label"]}
+@map_router.delete('/api/map/edges/{edge_id}')
+def map_delete_edge(edge_id:int,expected_token:str|None=None):
+    with editing(expected_token) as conn:
+        if not conn.execute('DELETE FROM map_edges WHERE id=?',(edge_id,)).rowcount:
+            raise fastapi.HTTPException(404,'通道不存在')
+    return {'status':'success'}
 
 
-@map_router.post("/api/map/auto-room")
-def map_auto_room(req: MapAutoRoomRequest):
-    """推演时自动在父房间旁边生长新房间。"""
-    conn = get_db_connection()
-    new_id = auto_place_room(
-        conn, req.map_id, req.parent_room_id,
-        req.label, req.node_id, req.description
-    )
-    conn.close()
-    if new_id:
-        return {"status": "success", "id": new_id}
-    return {"status": "skipped", "message": "四个方向均被占用"}
+from character_cards import require_dm
 
 
-@map_router.put("/api/map/rooms/{room_id}/state")
-def map_set_room_state(room_id: int, state: str):
-    """快速更新房间状态（unknown/explored/locked/active）。"""
-    if state not in ("unknown", "explored", "locked", "active"):
-        raise fastapi.HTTPException(status_code=400, detail="非法状态值")
-    conn = get_db_connection()
-    conn.execute("UPDATE map_rooms SET state=? WHERE id=?", (state, room_id))
-    conn.commit(); conn.close()
-    return {"status": "success"}
+@map_router.post('/api/map/move', dependencies=[fastapi.Depends(require_dm)])
+def map_move_to_room(room_id:int|None=None,timeline_id:int|None=None,expected_token:str|None=None):
+    from spatial import set_position
+    with editing(expected_token) as conn:
+        from character_profiles import require_idle
+        if expected_token is None:
+            raise fastapi.HTTPException(422, '世界编辑需要当前版本，请刷新地图后重试')
+        require_idle(conn, expected_token)
+        if timeline_id is not None and not conn.execute('SELECT id FROM timelines WHERE id=?',(timeline_id,)).fetchone():
+            raise fastapi.HTTPException(404,'队伍不存在')
+        target=set_position(conn,room_id,timeline_id)
+    return {'status':'success','room_id':room_id,'label':target['label'] if target else ''}
 
 
-# ---------------------------------------------------------
-# 独立地图文件 I/O API（前端可直接调用）
-# ---------------------------------------------------------
-@map_router.post("/api/map/export-file")
+@map_router.post('/api/map/auto-room')
+def map_auto_room(req:MapAutoRoomRequest):
+    from map_review import auto_room
+    try: return auto_room(req)
+    except ValueError as exc: raise fastapi.HTTPException(422,str(exc)) from exc
+
+
+@map_router.put('/api/map/rooms/{room_id}/state')
+def map_set_room_state(room_id:int,state:str,expected_token:str|None=None):
+    from spatial import ROOM_STATES,room_record
+    with editing(expected_token) as conn:
+        if state not in ROOM_STATES: raise ValueError('地点状态无效')
+        room_record(conn,room_id)
+        conn.execute('UPDATE map_rooms SET state=? WHERE id=?',(state,room_id))
+    return {'status':'success'}
+
+
+@map_router.post('/api/map/export-file')
 def map_export_file():
-    """将当前地图导出为独立 JSON 文件。"""
-    conn = get_db_connection()
-    data = export_map_data(conn)
-    conn.close()
-    return {"status": "success", "data": data}
+    with safe_db() as conn: return {'status':'success','data':export_map_data(conn)}
 
 
-@map_router.post("/api/map/import-file")
-def map_import_file(data: dict):
-    """从前端上传的 JSON 导入地图数据（先清空旧地图）。"""
-    conn = get_db_connection()
-    clear_map_data(conn)
-    import_map_data(conn, data)
-    conn.close()
-    return {"status": "success"}
+@map_router.post('/api/map/import-file')
+def map_import_file(data:dict):
+    expected=data.get('expected_token')
+    with editing(expected) as conn:
+        validate_import(conn,data)  # Complete validation before any deletion.
+        clear_map_data(conn); import_map_data(conn,data)
+    return {'status':'success'}

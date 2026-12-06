@@ -1,0 +1,18 @@
+# Build from an allowlist: never send local databases, campaigns or credentials.
+*
+!/*.py
+!/*.html
+!/*.css
+!/*.js
+!/requirements.txt
+!/frontend_vendor/
+!/frontend_vendor/**
+!/scripts/
+!/scripts/*.py
+!/data/
+!/data/demo/
+!/data/demo/**
+!/helpers/
+!/helpers/**
+**/__pycache__
+**/*.pyc

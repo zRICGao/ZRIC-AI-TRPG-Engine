@@ -1,5 +1,9 @@
+from providers import evaluate
+from world import entity_state_context, resolve_entity, record_event, refresh_wiki, link_character, encode, apply_state_changes
+from database import connect_db, atomic
+from providers import generation, parse_object
 """
-Z.R.I.C 引擎 — 触发器系统模块 (trigger.py)
+APERTUS-MUNDUS 引擎 — 触发器系统模块 (trigger.py)
 
 支持功能：
 - DAG 条件树：{"op": "and|or|not", "children": [...]}，旧 AND 列表自动迁移
@@ -15,7 +19,7 @@ from contextlib import contextmanager
 from datetime import datetime
 
 import fastapi
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from logger import get_logger
@@ -29,28 +33,25 @@ trigger_router = APIRouter(tags=["触发器系统"])
 # 依赖注入
 # ---------------------------------------------------------
 _db_file: str = ""
-_deepseek_client = None
+_generation_client = None
 _fn_get_system_context = None
 _fn_append_to_memory = None
 
 
-def configure_trigger(db_file: str, deepseek_client,
+def configure_trigger(db_file: str, generation_client,
                       fn_get_system_context=None,
                       fn_append_to_memory=None):
-    global _db_file, _deepseek_client, _fn_get_system_context, _fn_append_to_memory
+    global _db_file, _generation_client, _fn_get_system_context, _fn_append_to_memory
     _db_file = db_file
-    _deepseek_client = deepseek_client
+    _generation_client = generation_client
     _fn_get_system_context = fn_get_system_context
     _fn_append_to_memory = fn_append_to_memory
     _ensure_schema()
 
 
 def get_db_connection():
-    conn = sqlite3.connect(_db_file, timeout=10)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=10000")
-    return conn
+    return connect_db(_db_file)
+
 
 
 @contextmanager
@@ -84,6 +85,9 @@ def _ensure_schema():
                 conn.execute(f"ALTER TABLE triggers ADD COLUMN {col} {typedef}")
             except sqlite3.OperationalError:
                 pass  # 列已存在
+
+        if 'timeline_id' not in {r[1] for r in conn.execute('PRAGMA table_info(triggers)')}:
+            conn.execute('ALTER TABLE triggers ADD COLUMN timeline_id INTEGER')
 
         # trigger_judgements 表（AI 判定审计记录，不作缓存读路径）
         conn.execute("""
@@ -135,6 +139,7 @@ class TriggerCreateRequest(BaseModel):
     prerequisite_trigger_ids: list[int] = []
     exclude_trigger_ids: list[int] = []
     max_fire_count: int = 0             # 0=无限；>0=触发N次后永久封锁
+    timeline_id: int | None = None
     actions: list = []                  # 触发时执行的副作用动作列表
 
 class TriggerUpdateRequest(BaseModel):
@@ -148,12 +153,14 @@ class TriggerUpdateRequest(BaseModel):
     prerequisite_trigger_ids: list[int] = []
     exclude_trigger_ids: list[int] = []
     max_fire_count: int = 0
+    timeline_id: int | None = None
     actions: list = []
 
 class CheckTriggersRequest(BaseModel):
     scene_id: int
     scene_name: str
     scene_content: str
+    timeline_id: int | None = None
 
 
 # ---------------------------------------------------------
@@ -260,29 +267,9 @@ def _judge_leaf(node: dict, scene_id: int, chars: list, all_inv: str) -> bool | 
 # ---------------------------------------------------------
 # 递归树求值
 # ---------------------------------------------------------
-def _eval_tree(node: dict, scene_id: int, chars: list, all_inv: str,
-               ai_cache: dict, _depth: int = 0) -> bool:
-    if _depth > 20:
-        _log.warning("条件树深度超限（>20），截断求值返回 False")
-        return False
-    if "op" in node:
-        op = node["op"]
-        children = node.get("children", [])
-        if not children:
-            return False
-        if op == "and":
-            return all(_eval_tree(c, scene_id, chars, all_inv, ai_cache, _depth+1) for c in children)
-        if op == "or":
-            return any(_eval_tree(c, scene_id, chars, all_inv, ai_cache, _depth+1) for c in children)
-        if op == "not":
-            return not _eval_tree(children[0], scene_id, chars, all_inv, ai_cache, _depth+1)
-        _log.warning("条件树遇到未知 op: %s，跳过返回 False", op)
-        return False
-    # 叶节点
-    r = _judge_leaf(node, scene_id, chars, all_inv)
-    if r is None:  # ai 类型
-        return ai_cache.get(node.get("value", "").strip(), False)
-    return r
+def _eval_tree(node,scene_id,chars,all_inv,ai_cache,_depth=0,conn=None,timeline_id=None):
+    return _eval_tree_3val(node,scene_id,chars,all_inv,ai_cache,_depth,conn,timeline_id) is True
+
 
 
 # ---------------------------------------------------------
@@ -291,154 +278,68 @@ def _eval_tree(node: dict, scene_id: int, chars: list, all_inv: str,
 _MAYBE = object()  # 哨兵：AI 条件结果未知，需调用后确定
 
 
-def _eval_tree_3val(node: dict, scene_id: int, chars: list, all_inv: str,
-                    ai_cache: dict, _depth: int = 0):
-    """
-    在调用 AI 前做剪枝：非 AI 条件按短路逻辑求值，AI 条件返回 _MAYBE。
-    返回 True/False 表示已由非 AI 条件确定结果；返回 _MAYBE 则需要 AI。
-    已在 ai_cache 中的 AI 条件直接读缓存，视为已知值。
-    """
-    if _depth > 20:
-        return False
-    if "op" in node:
-        op = node["op"]
-        children = node.get("children", [])
-        if not children:
-            return False
-        if op == "and":
-            has_maybe = False
-            for c in children:
-                r = _eval_tree_3val(c, scene_id, chars, all_inv, ai_cache, _depth + 1)
-                if r is False:
-                    return False        # AND 短路：某非 AI 条件已失败，整体为 False
-                if r is _MAYBE:
-                    has_maybe = True
-            return _MAYBE if has_maybe else True
-        if op == "or":
-            has_maybe = False
-            for c in children:
-                r = _eval_tree_3val(c, scene_id, chars, all_inv, ai_cache, _depth + 1)
-                if r is True:
-                    return True        # OR 短路：某非 AI 条件已满足，整体为 True
-                if r is _MAYBE:
-                    has_maybe = True
-            return _MAYBE if has_maybe else False
-        if op == "not":
-            r = _eval_tree_3val(children[0], scene_id, chars, all_inv, ai_cache, _depth + 1)
-            if r is _MAYBE:
-                return _MAYBE
-            return not r
-        return False
-    # 叶节点
-    r = _judge_leaf(node, scene_id, chars, all_inv)
-    if r is None:                      # ai 类型
-        key = node.get("value", "").strip()
-        if key in ai_cache:
-            return bool(ai_cache[key]) # 命中跨触发器缓存，视为已知
+def _eval_tree_3val(node,scene_id,chars,all_inv,ai_cache,_depth=0,conn=None,timeline_id=None):
+    if _depth>20: return _MAYBE
+    if 'op' in node:
+        children=node.get('children',[])
+        if not children: return _MAYBE
+        values=[_eval_tree_3val(c,scene_id,chars,all_inv,ai_cache,_depth+1,conn,timeline_id) for c in children]
+        op=node['op']
+        if op=='and': return False if any(v is False for v in values) else _MAYBE if any(v is _MAYBE for v in values) else True
+        if op=='or': return True if any(v is True for v in values) else _MAYBE if any(v is _MAYBE for v in values) else False
+        if op=='not' and len(values)==1: return _MAYBE if values[0] is _MAYBE else not values[0]
         return _MAYBE
+    if node.get('type')=='entity_state':
+        if conn is None: return _MAYBE
+        spec=node.get('value',{})
+        try:
+            if isinstance(spec,str): spec=json.loads(spec)
+            entity=resolve_entity(conn,uid=spec['entity_uid'])
+            states=entity_state_context(conn,entity['uid'],timeline_id=timeline_id)
+            values=[s['value'] for s in states if s['key']==spec['state_key'] and s['target_uid']==spec.get('target_uid','')]
+            if not values: return _MAYBE
+            a,b=values[0],spec['value']
+            import operator
+            compare={'eq':operator.eq,'ne':operator.ne,'gt':operator.gt,'ge':operator.ge,'lt':operator.lt,'le':operator.le}[spec.get('operator','eq')]
+            return compare(a,b)
+        except (ValueError,TypeError,KeyError): return _MAYBE
+    if node.get('type') == 'state_rule':
+        if conn is None: return _MAYBE
+        from state_query import snapshot
+        from state_rules import evaluate as evaluate_rule
+        spec = node.get('value', {})
+        try:
+            if isinstance(spec, str): spec = json.loads(spec)
+            result = evaluate_rule({'op': 'rule', 'key': spec['key']}, snapshot(conn, timeline_id=timeline_id))
+            return _MAYBE if result['value'] is None else result['value']
+        except (ValueError, KeyError, TypeError): return _MAYBE
+    if node.get('type') not in {'ai','scene','item','stat'}: return _MAYBE
+    r=_judge_leaf(node,scene_id,chars,all_inv)
+    if r is None:
+        cached=ai_cache.get(node.get('value','').strip())
+        return _MAYBE if cached is None else cached
     return r
+
 
 
 # ---------------------------------------------------------
 # AI 批量判断（judgements 表仅作审计，不作缓存读路径）
 # ---------------------------------------------------------
-def _batch_judge_ai(values: list[str], scene_name: str, scene_content: str,
-                    conn, trigger_id: int | None = None,
-                    scene_id: int = 0) -> dict[str, bool]:
-    """
-    返回 {value: bool} 字典。
-    AI 成功时写入 trigger_judgements（审计用）；降级/失败时不落库，避免污染。
-    """
-    if not values:
-        return {}
+def _batch_judge_ai(values,scene_name,scene_content,conn,trigger_id=None,scene_id=0,timeline_id=None):
+    scope={'timeline_id':timeline_id} if timeline_id is not None else {}
+    context=_fn_get_system_context(conn,scene_name,scene_content,**scope) if _fn_get_system_context else ()
+    questions={str(i):{"type":"noul","instructions":"仅根据已确认事实判断以下条件是否成立："+value} for i,value in enumerate(values)}
+    decisions=evaluate({"scene":scene_name,"content":scene_content,"confirmed_context":context},questions)
+    results={}
+    for i,value in enumerate(values):
+        decision=decisions[str(i)]
+        answer=None if decision.status!='ok' or .1<decision.value<.9 else decision.value>=.9
+        results[value]=answer
+        if answer is not None:
+            conn.execute("INSERT INTO trigger_judgements(trigger_id,scene_id,scene_name,timestamp,reasoning,result,condition_hash) VALUES(?,?,?,?,?,?,?)",
+                (trigger_id,scene_id,scene_name,datetime.now().isoformat(),decision.provider+': '+decision.evidence,int(answer),hashlib.md5(value.encode()).hexdigest()))
+    return results
 
-    # ── 调用 AI ────────────────────────────────────────────────────────────
-    worldview, party_status, _, session_memory, \
-        _, world_entities_text, _, _ = \
-        _fn_get_system_context(conn, scene_name, scene_content)
-
-    n = len(values)
-    conditions_text = "\n".join(f"{i+1}. {v}" for i, v in enumerate(values))
-
-    static_system_prompt = (
-        "你是一个严谨的剧情逻辑判定器。\n"
-        "你的任务是根据玩家的【最新动作】，判断一组触发条件是否成立。\n\n"
-        "--- 基础世界观约束 ---\n"
-        f"{worldview}\n\n"
-        "--- 当前世界实体状态 ---\n"
-        f"{world_entities_text}\n\n"
-        "--- 判定规则 ---\n"
-        "1. 必须【绝对优先】以 User 提供的【核心动作与场景】作为判定依据。\n"
-        "2. 必须严格返回 JSON，先进行一句话短推理，再输出结果。\n"
-        "3. JSON 格式：\n"
-        "{\n"
-        "  \"reasoning\": \"简短的逻辑推演（限50字以内）\",\n"
-        "  \"results\": [true, false, ...]\n"
-        "}\n"
-        f"4. results 数组长度必须恰好为 {n}，顺序与条件一致。"
-    )
-
-    dynamic_user_prompt = (
-        "【近期记忆】\n"
-        f"{session_memory}\n\n"
-        "【队伍状态】\n"
-        f"{party_status}\n\n"
-        "====================================\n"
-        "【核心动作与场景 (判定最高优先级)】\n"
-        f"场景名称：{scene_name}\n"
-        f"玩家动作：{scene_content}\n"
-        "====================================\n\n"
-        f"请针对上述信息，依次判断以下 {n} 个条件是否成立：\n"
-        f"{conditions_text}"
-    )
-
-    raw_results: list[bool] = [False] * n
-    reasoning = ""
-    ai_succeeded = False
-
-    try:
-        resp = _deepseek_client.chat.completions.create(
-            model="deepseek-chat",
-            messages=[
-                {"role": "system", "content": static_system_prompt},
-                {"role": "user",   "content": dynamic_user_prompt},
-            ],
-            temperature=0.1,
-            max_tokens=600 + 10 * n,
-            response_format={"type": "json_object"},
-        )
-        if resp.choices[0].finish_reason == "length":
-            _log.warning("AI 触发器推理被截断，降级为全 False，不写缓存")
-        else:
-            parsed = json.loads(resp.choices[0].message.content)
-            reasoning = parsed.get("reasoning", "")
-            _log.info("触发器推演逻辑: %s", reasoning)
-            results = parsed.get("results", [])
-            if len(results) == n:
-                raw_results = [bool(r) for r in results]
-                ai_succeeded = True
-            else:
-                _log.warning("AI 返回 results 长度 %d ≠ 期望 %d，降级", len(results), n)
-    except Exception as e:
-        _log.warning("AI 触发器批量判断失败: %s", e)
-
-    result_map: dict[str, bool] = dict(zip(values, raw_results))
-
-    # ── 仅在 AI 成功时写入审计表，失败/降级不落库避免缓存污染 ──────────────
-    if ai_succeeded:
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        for i, (val, res) in enumerate(zip(values, raw_results)):
-            note = reasoning if i == 0 else f"(batch #{trigger_id} 共 {n} 条)"
-            conn.execute(
-                "INSERT INTO trigger_judgements "
-                "(trigger_id, scene_id, scene_name, timestamp, reasoning, result, condition_hash) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (trigger_id, scene_id, scene_name, ts, note, int(res),
-                 hashlib.md5(val.strip().encode()).hexdigest()),
-            )
-        # 注意：不在此处 commit，由调用方（check_triggers）统一提交
-
-    return result_map
 
 
 # ---------------------------------------------------------
@@ -446,7 +347,7 @@ def _batch_judge_ai(values: list[str], scene_name: str, scene_content: str,
 # ---------------------------------------------------------
 def _generate_node_ai(prompt: str, scene_name: str, conn) -> dict | None:
     """使用 AI 即兴生成一个剧情节点，返回 {name, content} 或 None（失败时）。"""
-    if not _deepseek_client or not _fn_get_system_context:
+    if not _generation_client or not _fn_get_system_context:
         return None
     try:
         worldview, party_status, _, session_memory, \
@@ -473,8 +374,8 @@ def _generate_node_ai(prompt: str, scene_name: str, conn) -> dict | None:
             "【节点生成提示】\n"
             f"{prompt}"
         )
-        resp = _deepseek_client.chat.completions.create(
-            model="deepseek-chat",
+        resp = _generation_client.chat.completions.create(
+            model=generation.settings.model,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user",   "content": user_prompt},
@@ -499,8 +400,24 @@ def _generate_node_ai(prompt: str, scene_name: str, conn) -> dict | None:
 # 触发器动作执行（触发时副作用）
 # 返回 side_effects dict 供 check_triggers 聚合后下发给前端
 # ---------------------------------------------------------
+
+def party_members(conn, timeline_id):
+    if timeline_id is None: return None
+    team=conn.execute('SELECT char_ids,status FROM timelines WHERE id=?',(timeline_id,)).fetchone()
+    if not team or team['status']!='active': raise ValueError('The squad is not active')
+    return {int(x) for x in team['char_ids'].split(',') if x.isdigit()}
+
+
+def append_rule_memory(conn, timeline_id, text):
+    if timeline_id is None:
+        if _fn_append_to_memory: _fn_append_to_memory(conn,text)
+    else:
+        from memory_service import _tl_append_memory
+        _tl_append_memory(conn,timeline_id,text)
+
+
 def _execute_actions(actions_raw: str, conn, trigger_id: int,
-                     scene_id: int, scene_name: str) -> dict:
+                     scene_id: int, scene_name: str, timeline_id=None) -> dict:
     """
     动作类型一览：
       set_flag      — {key, value}：写入 game_flags 表
@@ -514,6 +431,7 @@ def _execute_actions(actions_raw: str, conn, trigger_id: int,
       mod_npc       — {name, field, value?, delta?}：改实体 status / emotion_* / memory_add
       entity_script — {name, action}：appear | leave | die | attack
     """
+    members = party_members(conn, timeline_id)
     side_effects: dict = {
         "text_injections":  [],   # [{node_id, text}]
         "option_injections": [],  # [{node_id, option_id, text, next_node_id}]
@@ -524,11 +442,23 @@ def _execute_actions(actions_raw: str, conn, trigger_id: int,
 
     try:
         actions = json.loads(actions_raw or "[]")
-    except (json.JSONDecodeError, TypeError):
-        return side_effects
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ValueError('Invalid trigger action JSON') from exc
 
+    if not isinstance(actions,list) or any(not isinstance(a,dict) for a in actions):
+        raise ValueError('Trigger actions must be objects')
     for act in actions:
+        # Resolve once; every targeted SQL mutation below uses the immutable UID.
+        if act.get('type') in {'mod_npc','entity_script','mod_stat','mod_inventory'} and (act.get('entity_uid') or act.get('target','').upper()!='PC' and act.get('type') in {'mod_stat','mod_inventory'} or act.get('type') in {'mod_npc','entity_script'}):
+            row=resolve_entity(conn,uid=act.get('entity_uid'),name=act.get('name') or act.get('target'))
+            character=conn.execute('SELECT id,role FROM characters WHERE entity_uid=?',(row['uid'],)).fetchone()
+            if members is not None and character and character['role']=='PC' and character['id'] not in members:
+                raise ValueError('A squad rule cannot change another squad member')
+            act=dict(act); act['name']=row['uid']; act['target']=row['uid']
         atype = act.get("type", "")
+        if atype not in {'set_flag','mod_stat','add_memory','fire_trigger','inject_text','inject_option',
+                         'gen_node','mod_inventory','mod_npc','entity_script','set_state','spawn_npc','mod_worldview','add_lore','reveal_rag'}:
+            raise ValueError(f'Unknown trigger action: {atype}')
         try:
             # ── 原有四种 ──────────────────────────────────────────────────────
             if atype == "set_flag":
@@ -548,13 +478,13 @@ def _execute_actions(actions_raw: str, conn, trigger_id: int,
                 delta  = int(act.get("delta",  0))
                 if attr in ("hp", "san") and delta != 0:
                     if target.upper() == "PC":
-                        conn.execute(
-                            f"UPDATE characters SET {attr}=MAX(0,{attr}+?) WHERE role='PC'",
-                            (delta,)
-                        )
+                        targets=[r['id'] for r in conn.execute("SELECT id FROM characters WHERE role='PC'")
+                                 if members is None or r['id'] in members]
+                        for char_id in targets:
+                            conn.execute(f"UPDATE characters SET {attr}=MAX(0,{attr}+?) WHERE id=?",(delta,char_id))
                     else:
                         conn.execute(
-                            f"UPDATE characters SET {attr}=MAX(0,{attr}+?) WHERE name=?",
+                            f"UPDATE characters SET {attr}=MAX(0,{attr}+?) WHERE entity_uid=?",
                             (delta, target)
                         )
                     _log.info("触发器 %d mod_stat: [%s] %s %+d", trigger_id, target, attr, delta)
@@ -564,7 +494,7 @@ def _execute_actions(actions_raw: str, conn, trigger_id: int,
             elif atype == "add_memory":
                 text = str(act.get("text", "")).strip()
                 if text and _fn_append_to_memory:
-                    _fn_append_to_memory(conn, text)
+                    append_rule_memory(conn, timeline_id, text)
                     _log.info("触发器 %d add_memory: %s…", trigger_id, text[:40])
                     side_effects["log"].append(f"📝 记忆已写入：{text[:30]}…" if len(text) > 30 else f"📝 记忆已写入：{text}")
 
@@ -650,6 +580,7 @@ def _execute_actions(actions_raw: str, conn, trigger_id: int,
                 nav_mode = str(act.get("mode", "soft")).strip()
                 if prompt:
                     result = _generate_node_ai(prompt, scene_name, conn)
+                    if not result: raise ValueError('Trigger scene generation failed')
                     if result:
                         cur = conn.execute(
                             "INSERT INTO nodes (name, summary, content) VALUES (?,?,?)",
@@ -678,15 +609,16 @@ def _execute_actions(actions_raw: str, conn, trigger_id: int,
                         ).fetchall()]
                     else:
                         chars = [dict(r) for r in conn.execute(
-                            "SELECT id, inventory FROM characters WHERE name=?", (target,)
+                            "SELECT id, inventory FROM characters WHERE entity_uid=?", (target,)
                         ).fetchall()]
                     for c in chars:
+                        if target.upper() == "PC" and members is not None and c["id"] not in members: continue
                         inv = (c.get("inventory") or "").strip()
                         if op == "add":
                             new_inv = (inv + ", " + item).lstrip(", ")
                         else:
                             parts   = [p.strip() for p in inv.split(",")]
-                            parts   = [p for p in parts if item.lower() not in p.lower()]
+                            parts   = [p for p in parts if item.lower() != p.lower()]
                             new_inv = ", ".join(p for p in parts if p)
                         conn.execute(
                             "UPDATE characters SET inventory=? WHERE id=?",
@@ -703,7 +635,7 @@ def _execute_actions(actions_raw: str, conn, trigger_id: int,
                 if not name:
                     continue
                 row = conn.execute(
-                    "SELECT id, state_desc FROM world_entities WHERE name=?", (name,)
+                    "SELECT id, state_desc FROM world_entities WHERE uid=?", (name,)
                 ).fetchone()
                 if not row:
                     _log.warning("触发器 %d mod_npc: 找不到实体「%s」", trigger_id, name)
@@ -714,7 +646,7 @@ def _execute_actions(actions_raw: str, conn, trigger_id: int,
                 if field == "status":
                     val = str(act.get("value", "active")).strip()
                     conn.execute(
-                        "UPDATE world_entities SET status=?, updated_at=? WHERE name=?",
+                        "UPDATE world_entities SET status=?, updated_at=? WHERE uid=?",
                         (val, ts, name)
                     )
                     _log.info("触发器 %d mod_npc: %s.status → %s", trigger_id, name, val)
@@ -731,7 +663,7 @@ def _execute_actions(actions_raw: str, conn, trigger_id: int,
                     emo[emo_key] = max(-100, min(100, emo.get(emo_key, 0) + delta))
                     sd["emotion"] = emo
                     conn.execute(
-                        "UPDATE world_entities SET state_desc=?, updated_at=? WHERE name=?",
+                        "UPDATE world_entities SET state_desc=?, updated_at=? WHERE uid=?",
                         (json.dumps(sd, ensure_ascii=False), ts, name)
                     )
                     _log.info("触发器 %d mod_npc: %s.%s %+d", trigger_id, name, emo_key, delta)
@@ -749,7 +681,7 @@ def _execute_actions(actions_raw: str, conn, trigger_id: int,
                         mem.append(mem_text)
                         sd["memory"] = mem[-20:]
                         conn.execute(
-                            "UPDATE world_entities SET state_desc=?, updated_at=? WHERE name=?",
+                            "UPDATE world_entities SET state_desc=?, updated_at=? WHERE uid=?",
                             (json.dumps(sd, ensure_ascii=False), ts, name)
                         )
                         _log.info("触发器 %d mod_npc memory_add: %s ← %s…", trigger_id, name, mem_text[:30])
@@ -761,7 +693,7 @@ def _execute_actions(actions_raw: str, conn, trigger_id: int,
                 if not name:
                     continue
                 row = conn.execute(
-                    "SELECT id, state_desc FROM world_entities WHERE name=?", (name,)
+                    "SELECT id, state_desc FROM world_entities WHERE uid=?", (name,)
                 ).fetchone()
                 if not row:
                     _log.warning("触发器 %d entity_script: 找不到实体「%s」", trigger_id, name)
@@ -772,7 +704,7 @@ def _execute_actions(actions_raw: str, conn, trigger_id: int,
                 if action in ("appear", "leave", "die"):
                     status_map = {"appear": "active", "leave": "moved", "die": "dead"}
                     conn.execute(
-                        "UPDATE world_entities SET status=?, updated_at=? WHERE name=?",
+                        "UPDATE world_entities SET status=?, updated_at=? WHERE uid=?",
                         (status_map[action], ts, name)
                     )
                     _log.info("触发器 %d entity_script: %s → %s", trigger_id, name, action)
@@ -792,45 +724,27 @@ def _execute_actions(actions_raw: str, conn, trigger_id: int,
                     sd["emotion"] = emo
                     sd["memory"]  = mem[-20:]
                     conn.execute(
-                        "UPDATE world_entities SET state_desc=?, updated_at=? WHERE name=?",
+                        "UPDATE world_entities SET state_desc=?, updated_at=? WHERE uid=?",
                         (json.dumps(sd, ensure_ascii=False), ts, name)
                     )
                     _log.info("触发器 %d entity_script: %s 发动攻击", trigger_id, name)
                     side_effects["log"].append(f"⚙️ {name} 发动攻击（愤怒+30，信任-20）")
 
             # ── 世界构建层 ───────────────────────────────────────────────────
+            elif atype == "set_state":
+                for change in act.get('changes',[]):
+                    character=conn.execute('SELECT id,role FROM characters WHERE entity_uid=?',(change.get('entity_uid'),)).fetchone()
+                    if members is not None and character and character['role']=='PC' and character['id'] not in members:
+                        raise ValueError('A squad rule cannot change another squad member')
+                event=record_event(conn,'trigger_state','触发状态变更',act,timeline_id)
+                apply_state_changes(conn,act.get('definitions',[]),act.get('changes',[]),event)
             elif atype == "spawn_npc":
-                name      = str(act.get("name", "")).strip()[:50]
-                hp        = int(act.get("hp",  100))
-                san       = int(act.get("san",  80))
-                inventory = str(act.get("inventory", "")).strip()[:200]
-                desc      = str(act.get("desc", "")).strip()
-                if not name:
-                    continue
-                if conn.execute("SELECT id FROM characters WHERE name=?", (name,)).fetchone():
-                    _log.warning("触发器 %d spawn_npc: 角色「%s」已存在，跳过", trigger_id, name)
-                    side_effects["log"].append(f"🧑 NPC「{name}」已存在，跳过")
-                    continue
-                conn.execute(
-                    "INSERT INTO characters (name, role, hp, san, inventory, status) VALUES (?,?,?,?,?,?)",
-                    (name, "NPC", hp, san, inventory, "active")
-                )
-                state_desc = json.dumps({
-                    "desc":       desc or f"{name}，新登场的 NPC",
-                    "emotion":    {"trust": 0, "fear": 0, "irritation": 0},
-                    "breakpoint": {"threshold": 70, "trigger_field": "irritation", "reaction": ""},
-                    "memory":     [],
-                }, ensure_ascii=False)
-                if not conn.execute("SELECT id FROM world_entities WHERE name=?", (name,)).fetchone():
-                    conn.execute(
-                        "INSERT INTO world_entities (entity_type, name, status, state_desc, updated_at) "
-                        "VALUES (?,?,?,?,?)",
-                        ("npc", name, "active", state_desc,
-                         datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-                    )
-                _log.info("触发器 %d spawn_npc: 创建 NPC「%s」HP=%d SAN=%d", trigger_id, name, hp, san)
-                side_effects["log"].append(f"🧑 NPC「{name}」已登场（HP {hp} / SAN {san}）")
-
+                name=str(act.get('name','')).strip()
+                if not name: raise ValueError('NPC名称不能为空')
+                char=conn.execute("INSERT INTO characters(name,role,hp,san,inventory,personality) VALUES(?,'NPC',?,?,?,?)",
+                    (name,int(act.get('hp',50)),int(act.get('san',60)),str(act.get('inventory','')),str(act.get('desc','')))).lastrowid
+                uid=link_character(conn,char,new=True)
+                side_effects['log'].append(f'NPC「{name}」登场')
             elif atype == "mod_worldview":
                 op   = str(act.get("op",   "append")).strip()
                 text = str(act.get("text", "")).strip()
@@ -874,7 +788,7 @@ def _execute_actions(actions_raw: str, conn, trigger_id: int,
                     side_effects["log"].append(f"🔓 RAG 文档「{title}」已解锁并载入向量库")
 
         except Exception as e:
-            _log.warning("触发器 %d action[%s] 执行失败: %s", trigger_id, atype, e)
+            raise ValueError(f"触发器 {trigger_id} 动作 {atype} 失败：{e}") from e
 
     return side_effects
 
@@ -894,7 +808,7 @@ def _has_gen_node_action(actions) -> bool:
 # ---------------------------------------------------------
 def _check_trigger(trigger_row, scene_id: int, scene_name: str,
                    scene_content: str, chars: list, all_inv: str,
-                   ai_cache: dict, conn) -> bool:
+                   ai_cache: dict, conn, timeline_id=None) -> bool:
     t = trigger_row
 
     # ── 前驱：所有前驱触发器必须已 fire ────────────────────────────────────
@@ -939,7 +853,7 @@ def _check_trigger(trigger_row, scene_id: int, scene_name: str,
         return False
 
     # ── 三值预求值：非 AI 条件短路剪枝，结果确定时直接返回，跳过 AI 调用 ──
-    pre = _eval_tree_3val(tree, scene_id, chars, all_inv, ai_cache)
+    pre = _eval_tree_3val(tree, scene_id, chars, all_inv, ai_cache, conn=conn,timeline_id=timeline_id)
     if pre is False:
         return False
     if pre is True:
@@ -951,10 +865,10 @@ def _check_trigger(trigger_row, scene_id: int, scene_name: str,
     if new_ai:
         unique = list(dict.fromkeys(new_ai))
         batch = _batch_judge_ai(unique, scene_name, scene_content, conn,
-                                trigger_id=t["id"], scene_id=scene_id)
+                                trigger_id=t["id"], scene_id=scene_id,timeline_id=timeline_id)
         ai_cache.update(batch)
 
-    return _eval_tree(tree, scene_id, chars, all_inv, ai_cache)
+    return _eval_tree(tree, scene_id, chars, all_inv, ai_cache, conn=conn,timeline_id=timeline_id)
 
 
 # ---------------------------------------------------------
@@ -1003,6 +917,7 @@ def create_trigger(req: TriggerCreateRequest):
              req.max_fire_count,
              json.dumps(req.actions, ensure_ascii=False))
         )
+        conn.execute("UPDATE triggers SET timeline_id=? WHERE id=?", (req.timeline_id, c.lastrowid))
         conn.commit()
     return {"status": "success", "id": c.lastrowid}
 
@@ -1014,6 +929,7 @@ def update_trigger(tid: int, req: TriggerUpdateRequest):
             if not conn.execute("SELECT id FROM nodes WHERE id=?", (req.target_node_id,)).fetchone():
                 raise fastapi.HTTPException(status_code=400, detail="目标节点不存在")
         conditions_json = _normalize_conditions(req)
+        conn.execute("UPDATE triggers SET timeline_id=? WHERE id=?", (req.timeline_id, tid))
         conn.execute(
             "UPDATE triggers SET label=?, target_node_id=?, mode=?, "
             "cond_type=?, cond_value=?, conditions=?, "
@@ -1071,119 +987,150 @@ def get_trigger_judgements(limit: int = 50):
     return {"status": "success", "judgements": rows}
 
 
+def evaluate_triggers(conn, scene_id, scene_name, scene_content, timeline_id=None, source_event_id=None):
+    """Apply rules using the caller's transaction; never commit or close its connection."""
+    from types import SimpleNamespace
+    if not conn.atomic_depth:
+        raise ValueError('Trigger evaluation requires a world transaction')
+    req=SimpleNamespace(scene_id=scene_id,scene_name=scene_name,scene_content=scene_content)
+    # 取未永久封锁的触发器：
+    # - fired=0：从未触发或无冷却可用
+    # - cooldown>0 AND 未达 max_fire 上限：可重复触发
+    pending = conn.execute(
+        "SELECT * FROM triggers WHERE fired=0 "
+        "OR (cooldown>0 AND (max_fire_count=0 OR fire_count < max_fire_count)) ORDER BY id"
+    ).fetchall()
+    if not pending:
+        return {"status": "success", "fired": []}
+
+    members = party_members(conn, timeline_id)
+    chars = [dict(r) for r in conn.execute("SELECT * FROM characters").fetchall()
+             if members is None or r['id'] in members]
+    all_inv = " ".join([(c.get("inventory") or "").lower() for c in chars])
+    ai_cache: dict[str, bool] = {}
+
+    fired_results    = []
+    text_injections  = []
+    option_injections = []
+    generated_nodes  = []
+    any_reveal_rag   = False
+
+    for original in pending:
+        # Earlier rules may change prerequisites, cooldowns, inventories and character state.
+        t=conn.execute('SELECT * FROM triggers WHERE id=?',(original['id'],)).fetchone()
+        if t['fired'] and (not t['cooldown'] or (t['max_fire_count'] and t['fire_count']>=t['max_fire_count'])):
+            continue
+        chars=[dict(r) for r in conn.execute('SELECT * FROM characters') if members is None or r['id'] in members]
+        all_inv=' '.join((c.get('inventory') or '').lower() for c in chars)
+        if t['timeline_id'] is not None and t['timeline_id'] != timeline_id:
+            continue
+        if source_event_id is not None and conn.execute('SELECT id FROM world_events WHERE operation_key=?',
+                (f'trigger:{source_event_id}:{t["id"]}',)).fetchone():
+            continue
+        if not _check_trigger(t, req.scene_id, req.scene_name,
+                               req.scene_content, chars, all_inv,
+                               ai_cache, conn,timeline_id=timeline_id):
+            continue
+
+        # ── 执行触发器动作副作用，收集前端需感知的副作用 ───────────────────
+        side = _execute_actions(
+            t["actions"] if "actions" in t.keys() else "[]",
+            conn, t["id"], req.scene_id, req.scene_name, timeline_id=timeline_id
+        )
+        text_injections.extend(side["text_injections"])
+        option_injections.extend(side["option_injections"])
+        if side["reveal_rag_ids"]:
+            any_reveal_rag = True
+
+        # gen_node 条目携带 actions_log，供前端在生成节点 toast 中展示
+        for gn in side["generated_nodes"]:
+            gn["actions_log"] = side["log"]
+        generated_nodes.extend(side["generated_nodes"])
+
+        record_event(conn,"trigger_fired",t["label"],{"trigger_id":t["id"],"actions":t["actions"],"source_event_id":source_event_id},
+                     timeline_id, f'trigger:{source_event_id}:{t["id"]}' if source_event_id is not None else None)
+
+        # ── 更新触发状态 ─────────────────────────────────────────────────
+        now_ts    = int(time.time())
+        cooldown  = t["cooldown"]       if "cooldown"       in t.keys() else 0
+        max_fire  = t["max_fire_count"] if "max_fire_count" in t.keys() else 0
+        new_count = (t["fire_count"]    if "fire_count"     in t.keys() else 0) + 1
+
+        if cooldown == 0:
+            new_fired = 1                                  # 无冷却：单次触发，永久封锁
+        elif max_fire > 0 and new_count >= max_fire:
+            new_fired = 1                                  # 达到次数上限，永久封锁
+        else:
+            new_fired = t["fired"]                         # 有冷却且未达上限，保持状态
+
+        conn.execute(
+            "UPDATE triggers SET fired=?, fire_count=?, last_fired_at=? WHERE id=?",
+            (new_fired, new_count, now_ts, t["id"])
+        )
+
+        # ── 构建结果条目 ─────────────────────────────────────────────────
+        # gen_node 触发器：跳转通知走 generated_nodes 通道，避免双重弹窗
+        # 且 target_node_id=0，fired_results 里的 hard 模式会错误跳转到节点0
+        if not side["generated_nodes"]:
+            target_node = conn.execute(
+                "SELECT * FROM nodes WHERE id=?", (t["target_node_id"],)
+            ).fetchone() if t["target_node_id"] else None
+
+            fired_results.append({
+                "trigger_id":       t["id"],
+                "label":            t["label"],
+                "mode":             t["mode"],
+                "target_node_id":   t["target_node_id"],
+                "target_node_name": target_node["name"] if target_node else "（无跳转目标）",
+                "fire_count":       new_count,
+                "actions_log":      side["log"],
+            })
+
+        # passive 模式无导航意图，不写记忆；soft/hard 模式写简洁的自然语言场景提示
+        # 跳转由当前后端事务完成，记忆同样属于当前提交。
+        if t["mode"] != "passive" and _fn_append_to_memory:
+            if side["generated_nodes"]:
+                gn = side["generated_nodes"][0]
+                append_rule_memory(
+                    conn, timeline_id,
+                    f"触发「{t['label']}」，进入「{gn['node_name']}」。"  #触发+触发器名称
+                )
+            elif t["target_node_id"]:
+                target_node = conn.execute(
+                    "SELECT name FROM nodes WHERE id=?", (t["target_node_id"],)
+                ).fetchone()
+                scene_label = target_node["name"] if target_node else f"场景{t['target_node_id']}"
+                append_rule_memory(
+                    conn, timeline_id,
+                    f"触发「{t['label']}」，场景切换至「{scene_label}」。"
+                )
+
+    hard_targets={item['target_node_id'] for item in fired_results if item['mode']=='hard' and item['target_node_id']}
+    hard_targets.update(item['node_id'] for item in generated_nodes if item['mode']=='hard')
+    if len(hard_targets)>1: raise ValueError('Conflicting forced destinations; scene commit was rolled back')
+    navigation=next(iter(hard_targets),None)
+    if navigation:
+        destination=conn.execute('SELECT is_draft FROM nodes WHERE id=?',(navigation,)).fetchone()
+        if not destination or destination['is_draft']: raise ValueError('Invalid forced destination')
+        if timeline_id is None:
+            conn.execute("INSERT OR REPLACE INTO system_state VALUES('player_current_scene_id',?)",(str(navigation),))
+        else:
+            conn.execute('UPDATE timelines SET current_node_id=? WHERE id=?',(navigation,timeline_id))
+        from spatial import scene_room,set_position
+        room=scene_room(conn,navigation)
+        if room: set_position(conn,room['id'],timeline_id)
+        record_event(conn,'trigger_navigation','Forced scene transition',{'node_id':navigation,'source_event_id':source_event_id},timeline_id)
+    return {"status":"success", "fired":fired_results, "text_injections":text_injections,
+            "option_injections":option_injections, "generated_nodes":generated_nodes,'navigation':navigation}
+
+
 @trigger_router.post("/api/game/check-triggers")
 def check_triggers(req: CheckTriggersRequest):
-    """检查所有符合条件的触发器（DAG 条件树）。"""
-    conn = get_db_connection()
-    try:
-        # 取未永久封锁的触发器：
-        # - fired=0：从未触发或无冷却可用
-        # - cooldown>0 AND 未达 max_fire 上限：可重复触发
-        pending = conn.execute(
-            "SELECT * FROM triggers WHERE fired=0 "
-            "OR (cooldown>0 AND (max_fire_count=0 OR fire_count < max_fire_count))"
-        ).fetchall()
-        if not pending:
-            conn.close()
-            return {"status": "success", "fired": []}
-
-        chars = [dict(r) for r in conn.execute("SELECT * FROM characters").fetchall()]
-        all_inv = " ".join([(c.get("inventory") or "").lower() for c in chars])
-        ai_cache: dict[str, bool] = {}
-
-        fired_results    = []
-        text_injections  = []
-        option_injections = []
-        generated_nodes  = []
-        any_reveal_rag   = False
-
-        for t in pending:
-            if not _check_trigger(t, req.scene_id, req.scene_name,
-                                   req.scene_content, chars, all_inv,
-                                   ai_cache, conn):
-                continue
-
-            # ── 执行触发器动作副作用，收集前端需感知的副作用 ───────────────────
-            side = _execute_actions(
-                t["actions"] if "actions" in t.keys() else "[]",
-                conn, t["id"], req.scene_id, req.scene_name
-            )
-            text_injections.extend(side["text_injections"])
-            option_injections.extend(side["option_injections"])
-            if side["reveal_rag_ids"]:
-                any_reveal_rag = True
-
-            # gen_node 条目携带 actions_log，供前端在生成节点 toast 中展示
-            for gn in side["generated_nodes"]:
-                gn["actions_log"] = side["log"]
-            generated_nodes.extend(side["generated_nodes"])
-
-            # ── 更新触发状态 ─────────────────────────────────────────────────
-            now_ts    = int(time.time())
-            cooldown  = t["cooldown"]       if "cooldown"       in t.keys() else 0
-            max_fire  = t["max_fire_count"] if "max_fire_count" in t.keys() else 0
-            new_count = (t["fire_count"]    if "fire_count"     in t.keys() else 0) + 1
-
-            if cooldown == 0:
-                new_fired = 1                                  # 无冷却：单次触发，永久封锁
-            elif max_fire > 0 and new_count >= max_fire:
-                new_fired = 1                                  # 达到次数上限，永久封锁
-            else:
-                new_fired = t["fired"]                         # 有冷却且未达上限，保持状态
-
-            conn.execute(
-                "UPDATE triggers SET fired=?, fire_count=?, last_fired_at=? WHERE id=?",
-                (new_fired, new_count, now_ts, t["id"])
-            )
-
-            # ── 构建结果条目 ─────────────────────────────────────────────────
-            # gen_node 触发器：跳转通知走 generated_nodes 通道，避免双重弹窗
-            # 且 target_node_id=0，fired_results 里的 hard 模式会错误跳转到节点0
-            if not side["generated_nodes"]:
-                target_node = conn.execute(
-                    "SELECT * FROM nodes WHERE id=?", (t["target_node_id"],)
-                ).fetchone() if t["target_node_id"] else None
-
-                fired_results.append({
-                    "trigger_id":       t["id"],
-                    "label":            t["label"],
-                    "mode":             t["mode"],
-                    "target_node_id":   t["target_node_id"],
-                    "target_node_name": target_node["name"] if target_node else "（无跳转目标）",
-                    "fire_count":       new_count,
-                    "actions_log":      side["log"],
-                })
-
-            # passive 模式无导航意图，不写记忆；soft/hard 模式写简洁的自然语言场景提示
-            # hard 模式场景切换的详细记忆由前端 log-scene-visit 统一写入，此处仅补充触发背景
-            if t["mode"] != "passive" and _fn_append_to_memory:
-                if side["generated_nodes"]:
-                    gn = side["generated_nodes"][0]
-                    _fn_append_to_memory(
-                        conn,
-                        f"触发「{t['label']}」，进入「{gn['node_name']}」。"  #触发+触发器名称
-                    )
-                elif t["target_node_id"]:
-                    target_node = conn.execute(
-                        "SELECT name FROM nodes WHERE id=?", (t["target_node_id"],)
-                    ).fetchone()
-                    scene_label = target_node["name"] if target_node else f"场景{t['target_node_id']}"
-                    _fn_append_to_memory(
-                        conn,
-                        f"触发「{t['label']}」，场景切换至「{scene_label}」。"
-                    )
-
-        conn.commit()
-        conn.close()
-        if any_reveal_rag:
-            refresh_vector_cache()
-        return {
-            "status":           "success",
-            "fired":            fired_results,
-            "text_injections":  text_injections,
-            "option_injections": option_injections,
-            "generated_nodes":  generated_nodes,
-        }
-    except Exception:
-        conn.close()
-        raise
+    # Compatibility/manual GM check. Scene commits call evaluate_triggers directly.
+    with safe_db() as conn, atomic(conn):
+        node=conn.execute('SELECT * FROM nodes WHERE id=?',(req.scene_id,)).fetchone()
+        if not node or node['is_draft']:
+            raise HTTPException(409,'Only confirmed scenes can run world rules')
+        result=evaluate_triggers(conn,req.scene_id,node['name'],node['content'],req.timeline_id)
+        refresh_wiki(conn)
+    return result
